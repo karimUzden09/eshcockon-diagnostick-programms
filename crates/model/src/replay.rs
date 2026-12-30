@@ -156,7 +156,11 @@ impl Replay {
                 hi = hi.max(v);
                 count += 1;
             }
-            ((count > 0).then(|| [lo, sum / count as f64, hi]), count)
+            if count == 0 {
+                (None, 0)
+            } else {
+                (Some([lo, sum / count as f64, hi]), count)
+            }
         })
     }
     fn refresh_log(&mut self) {

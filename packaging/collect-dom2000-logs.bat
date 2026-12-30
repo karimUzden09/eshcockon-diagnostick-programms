@@ -161,7 +161,11 @@ function Write-Archive {
                 foreach ($job in $jobs) {
                     # Random, exclusive, delete-on-close staging bounds RAM on x86.
                     $temp = [IO.Path]::Combine([IO.Path]::GetDirectoryName($part), [IO.Path]::GetRandomFileName())
-                    $snap = [IO.FileStream]::new($temp, 'CreateNew', 'ReadWrite', 'None', 131072, [IO.FileOptions]::DeleteOnClose)
+                    # Windows PowerShell 5.1 also sees FileSystemRights overloads.
+                    $snap = [IO.FileStream]::new(
+                        $temp, [IO.FileMode]::CreateNew, [IO.FileAccess]::ReadWrite,
+                        [IO.FileShare]::None, 131072, [IO.FileOptions]::DeleteOnClose
+                    )
                     try {
                         try { Copy-Snapshot $job.path $snap }
                         catch {
