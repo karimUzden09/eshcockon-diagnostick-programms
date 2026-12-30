@@ -2,6 +2,7 @@
 
 mod chart;
 mod input;
+mod live;
 mod view;
 
 use iced::{Event, Size, Subscription, Task, Theme, event, keyboard, widget, window};
@@ -34,41 +35,40 @@ fn main() -> iced::Result {
     .run()
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Data {
     name: String,
     session: Session,
     analysis: Analysis,
 }
 
-#[derive(Debug, Clone)]
-enum Source {
-    Recording(PathBuf),
-    Demo(char, bool),
-}
+impl Data {
+    fn read(path: PathBuf) -> Result<Arc<Self>, String> {
+        let session = serial_diagnostics::load(&path)?;
+        let name = path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        Self::from_session(name, session)
+    }
 
-impl Source {
-    fn read(self) -> Result<Arc<Data>, String> {
-        let (name, session) = match self {
-            Self::Demo(p, faults) => (
-                format!("ЭЛЕС-320  ·  Профиль {p}"),
-                serial_diagnostics::demo(p, 12, faults.then_some(4))?,
-            ),
-            Self::Recording(path) => (
-                path.file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .into_owned(),
-                serial_diagnostics::load(&path)?,
-            ),
-        };
+    fn from_session(name: String, session: Session) -> Result<Arc<Self>, String> {
         let analysis = serial_diagnostics::analyze(&session)?;
-        Ok(Arc::new(Data {
+        Ok(Arc::new(Self {
             name,
             session,
             analysis,
         }))
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum Mode {
+    Demo,
+    Capture,
+    #[default]
+    Analyze,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -93,16 +93,21 @@ impl Filter {
 
 #[derive(Debug, Clone)]
 enum Msg {
+    Mode(Mode),
+    Demo(live::Action),
+    Follow,
     Input(input::Action),
     Resize(Size),
     Browse,
-    Load(Source),
+    Load(PathBuf),
     Loaded(Result<Option<Arc<Data>>, String>),
+    Captured(Result<(Arc<Data>, Option<String>), String>),
     Export,
     Saved(Result<Option<PathBuf>, String>),
     Filter(Filter),
     Search(String),
     Select(usize),
+    Field(usize),
     Move(isize),
     Clear,
     Copy,
@@ -111,6 +116,9 @@ enum Msg {
 }
 
 struct App {
+    mode: Mode,
+    demo: live::Demo,
+    follow: bool,
     input: Option<input::Form>,
     data: Option<Arc<Data>>,
     size: Size,
@@ -118,6 +126,7 @@ struct App {
     search: String,
     matches: Vec<usize>,
     selected: usize,
+    field: usize,
     info: bool,
     busy: Option<&'static str>,
     notice: Option<Result<String, String>>,
@@ -126,6 +135,9 @@ struct App {
 impl Default for App {
     fn default() -> Self {
         Self {
+            mode: Mode::Analyze,
+            demo: live::Demo::default(),
+            follow: false,
             input: None,
             data: None,
             size: START,
@@ -133,6 +145,7 @@ impl Default for App {
             search: String::new(),
             matches: vec![],
             selected: 0,
+            field: 0,
             info: false,
             busy: None,
             notice: None,
@@ -151,10 +164,7 @@ async fn blocking<T: Send + 'static>(
 impl App {
     fn start(path: Option<PathBuf>) -> (Self, Task<Msg>) {
         let mut app = Self::default();
-        let task = app.update(Msg::Load(
-            path.map(Source::Recording)
-                .unwrap_or(Source::Demo('A', false)),
-        ));
+        let task = app.update(path.map(Msg::Load).unwrap_or(Msg::Mode(Mode::Demo)));
         (app, task)
     }
 
@@ -163,9 +173,7 @@ impl App {
             Event::Window(window::Event::Resized(size) | window::Event::Opened { size, .. }) => {
                 Some(Msg::Resize(size))
             }
-            Event::Window(window::Event::FileDropped(path)) => {
-                Some(Msg::Load(Source::Recording(path)))
-            }
+            Event::Window(window::Event::FileDropped(path)) => Some(Msg::Load(path)),
             Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) => {
                 use keyboard::{Key, key::Named};
                 match key.as_ref() {
@@ -183,33 +191,80 @@ impl App {
             }
             _ => None,
         });
-        if self.input.as_ref().is_some_and(|f| f.started.is_some()) {
+        use std::time::Duration;
+        if self.capturing() {
             Subscription::batch([
                 events,
-                iced::time::every(std::time::Duration::from_secs(1))
+                iced::time::every(Duration::from_millis(150))
                     .map(|_| Msg::Input(input::Action::Tick)),
+            ])
+        } else if self.mode == Mode::Demo && self.demo.playing && self.busy.is_none() {
+            Subscription::batch([
+                events,
+                iced::time::every(Duration::from_millis(1650))
+                    .map(|_| Msg::Demo(live::Action::Tick)),
             ])
         } else {
             events
         }
     }
 
+    fn capturing(&self) -> bool {
+        self.input.as_ref().is_some_and(|f| f.started.is_some())
+    }
+
+    fn current(&self) -> Option<&Arc<Data>> {
+        match self.mode {
+            Mode::Analyze => self.data.as_ref(),
+            Mode::Demo => Some(&self.demo.feed.data),
+            Mode::Capture => Some(&self.input.as_ref()?.preview.as_ref()?.data),
+        }
+    }
+
     fn record(&self) -> Option<&Record> {
-        self.data
-            .as_ref()?
+        self.current()?
             .analysis
             .frames
             .get(*self.matches.get(self.selected)?)
     }
 
+    fn reset_view(&mut self) {
+        self.follow = self.mode != Mode::Analyze;
+        self.search.clear();
+        self.filter = Filter::All;
+        self.notice = None;
+        self.refresh();
+    }
+
     fn refresh(&mut self) {
         self.matches.clear();
         self.selected = 0;
+        self.field = 0;
         self.info = false;
-        let Some(data) = &self.data else { return };
+        self.extend_matches(0);
+    }
+
+    fn pin(&mut self) {
+        self.follow = false;
+        if self.mode == Mode::Demo {
+            self.demo.playing = false;
+        }
+    }
+
+    fn follow_latest(&mut self) {
+        self.info = false;
+        self.follow = true;
+        self.field = 0;
+        self.selected = self.matches.len().saturating_sub(1);
+    }
+
+    fn extend_matches(&mut self, start: usize) {
+        let Some(data) = self.current().cloned() else {
+            return;
+        };
         let query = self.search.trim().to_lowercase();
         let needle = hex_query(&query);
-        for (i, r) in data.analysis.frames.iter().enumerate() {
+        for (i, r) in data.analysis.frames.iter().enumerate().skip(start) {
             if self.filter.matches(r)
                 && (query.is_empty()
                     || r.label.to_lowercase().contains(&query)
@@ -221,32 +276,46 @@ impl App {
                 self.matches.push(i);
             }
         }
+        if self.follow {
+            self.follow_latest();
+        }
+    }
+
+    fn show_recording(&mut self, data: Arc<Data>) {
+        self.mode = Mode::Analyze;
+        self.input = None;
+        self.data = Some(data);
+        self.reset_view();
+        self.info = self.matches.is_empty();
     }
 
     fn update(&mut self, msg: Msg) -> Task<Msg> {
         match msg {
-            Msg::Resize(size) => self.size = size,
-            Msg::Input(action) => return input::Form::handle(self, action),
-            Msg::Clear if self.input.is_some() => {
-                return input::Form::handle(self, input::Action::Back);
+            Msg::Resize(size) => {
+                self.size = size;
+                return Task::none();
             }
+            Msg::Input(action) => return input::Form::handle(self, action),
+            Msg::Clear if self.mode == Mode::Capture && !self.capturing() => {
+                return self.update(Msg::Mode(Mode::Analyze));
+            }
+            Msg::Captured(result) => match result {
+                Ok((data, interrupted)) => {
+                    self.show_recording(data);
+                    if let Some(reason) = interrupted {
+                        self.notice = Some(Err(format!(
+                            "Запись прервана. Сохраните принятые данные в ZIP. {reason}"
+                        )));
+                    } else {
+                        return self.update(Msg::Export);
+                    }
+                }
+                Err(e) => return input::Form::failed(self, e),
+            },
             Msg::Loaded(result) => {
-                let from_port = self.input.take().is_some();
                 self.busy = None;
                 match result {
-                    Ok(Some(data)) => {
-                        self.data = Some(data);
-                        self.search.clear();
-                        self.filter = Filter::All;
-                        self.notice = None;
-                        self.refresh();
-                        if self.matches.is_empty() {
-                            self.info = true;
-                        }
-                        if from_port {
-                            return self.update(Msg::Export);
-                        }
-                    }
+                    Ok(Some(data)) => self.show_recording(data),
                     Ok(None) => return Task::none(),
                     Err(e) => self.notice = Some(Err(e)),
                 }
@@ -259,7 +328,41 @@ impl App {
                     Err(e) => Some(Err(e)),
                 };
             }
-            _ if self.busy.is_some() || self.input.is_some() => return Task::none(),
+            _ if self.busy.is_some() => return Task::none(),
+            Msg::Mode(_) | Msg::Browse | Msg::Load(_) | Msg::Export if self.capturing() => {
+                return Task::none();
+            }
+            Msg::Browse | Msg::Load(_) if self.mode == Mode::Capture => {
+                // Leaving setup cancels any in-flight list request. File errors
+                // and cancelled dialogs then remain visible in Analysis.
+                let _ = self.update(Msg::Mode(Mode::Analyze));
+                return self.update(msg);
+            }
+            Msg::Mode(mode) => {
+                if self.mode == mode {
+                    return Task::none();
+                }
+                self.input = None;
+                self.mode = mode;
+                self.reset_view();
+                match mode {
+                    Mode::Capture => return input::Form::handle(self, input::Action::List),
+                    Mode::Demo if self.matches.is_empty() => self.play(live::Action::Tick),
+                    Mode::Analyze if self.data.is_some() && self.matches.is_empty() => {
+                        self.info = true
+                    }
+                    _ => {}
+                }
+            }
+            Msg::Demo(action) => {
+                self.play(action);
+                if matches!(action, live::Action::Toggle | live::Action::Fault)
+                    && !self.demo.playing
+                {
+                    return Task::none();
+                }
+            }
+            Msg::Follow => self.follow_latest(),
             Msg::Browse => {
                 self.busy = Some("Открытие файла…");
                 return Task::perform(
@@ -272,8 +375,8 @@ impl App {
                         else {
                             return Ok(None);
                         };
-                        let src = Source::Recording(file.path().to_owned());
-                        blocking(move || src.read()).await.map(Some)
+                        let src = file.path().to_owned();
+                        blocking(move || Data::read(src)).await.map(Some)
                     },
                     Msg::Loaded,
                 );
@@ -281,12 +384,12 @@ impl App {
             Msg::Load(src) => {
                 self.busy = Some("Анализ записи…");
                 return Task::perform(
-                    async move { blocking(move || src.read()).await.map(Some) },
+                    async move { blocking(move || Data::read(src)).await.map(Some) },
                     Msg::Loaded,
                 );
             }
             Msg::Export => {
-                let Some(data) = self.data.clone() else {
+                let Some(data) = self.current().cloned() else {
                     return Task::none();
                 };
                 self.busy = Some("Сохранение архива…");
@@ -335,20 +438,31 @@ impl App {
                 self.notice = None;
                 self.refresh();
             }
+            Msg::Field(i) => {
+                self.pin();
+                self.field = i;
+            }
             Msg::Select(i) => {
                 if i < self.matches.len() {
+                    self.pin();
                     self.selected = i;
+                    self.field = 0;
                     self.info = false;
                 }
             }
             Msg::Move(delta) => {
+                self.pin();
+                self.field = 0;
                 self.selected = self
                     .selected
                     .saturating_add_signed(delta)
                     .min(self.matches.len().saturating_sub(1));
                 self.info = false;
             }
-            Msg::Info => self.info = !self.info,
+            Msg::Info => {
+                self.pin();
+                self.info = !self.info;
+            }
             Msg::Copy => {
                 if let Some(record) = self.record() {
                     let bytes = hex(&record.bytes);

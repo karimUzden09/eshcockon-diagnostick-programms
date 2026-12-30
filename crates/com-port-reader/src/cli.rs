@@ -114,7 +114,17 @@ fn serial(path: &Path, args: &Args) -> io::Result<Option<Session>> {
         args.seconds
     );
     if let Some(seconds) = args.duration {
-        return timed_capture(port, path, &args.line, seconds, &AtomicBool::new(false)).map(Some);
+        return timed_capture(
+            port,
+            path,
+            &args.line,
+            seconds,
+            &AtomicBool::new(false),
+            |_| {},
+        )?
+        .complete()
+        .map_err(io::Error::other)
+        .map(Some);
     }
     let mut stdout = io::stdout().lock();
     capture(

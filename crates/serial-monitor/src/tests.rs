@@ -46,9 +46,13 @@ fn desktop_drills_down_filters_and_reopens_demo_archive() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("сеанс A.zip");
     let mut app = App::default();
-    let data = Source::Demo('A', true).read().unwrap();
+    let data = Data::from_session(
+        "ЭЛЕС-320 · Профиль A".into(),
+        serial_diagnostics::demo('A', 12, Some(4)).unwrap(),
+    )
+    .unwrap();
     serial_diagnostics::save(&path, &data.session, &data.analysis.summary()).unwrap();
-    let loaded = Source::Recording(path).read().unwrap();
+    let loaded = Data::read(path).unwrap();
     assert_eq!(data.session, loaded.session);
     send(&mut app, Msg::Loaded(Ok(Some(data))));
     assert_eq!(app.matches.len(), 36);
@@ -87,7 +91,7 @@ fn empty_dump_has_no_successful_frames_or_synthetic_times() {
     let file = dir.path().join("empty.bin");
     std::fs::write(&file, []).unwrap();
     let mut app = App::default();
-    let data = Source::Recording(file).read().unwrap();
+    let data = Data::read(file).unwrap();
     assert_eq!(data.analysis.bytes, 0);
     assert_eq!(data.analysis.duration_us, None);
     send(&mut app, Msg::Loaded(Ok(Some(data))));
@@ -99,16 +103,24 @@ fn empty_dump_has_no_successful_frames_or_synthetic_times() {
     assert_eq!(hex_query("f60a"), Some(vec![246, 10]));
 }
 
+fn ports(app: &mut App, ports: &[&str]) {
+    let token = app.input.as_ref().unwrap().stop.clone();
+    send(
+        app,
+        Msg::Input(input::Action::Listed(
+            token,
+            Ok(ports.iter().map(|s| s.to_string()).collect()),
+        )),
+    );
+}
+
 #[test]
 fn dedicated_input_requires_explicit_confirmation_without_opening_a_port() {
     use input::Action;
     let mut app = App::default();
     send(&mut app, Msg::Resize(MIN));
-    send(&mut app, Msg::Input(Action::List)); // The OS list task is not executed in this test.
-    send(
-        &mut app,
-        Msg::Input(Action::Available(Ok(vec!["COM7".into(), "COM8".into()]))),
-    );
+    send(&mut app, Msg::Mode(Mode::Capture)); // The OS list task is not executed in this test.
+    ports(&mut app, &["COM7", "COM8"]);
     send(&mut app, Msg::Input(Action::Select("COM7".into())));
     send(&mut app, Msg::Input(Action::Start));
     assert!(app.input.as_ref().unwrap().started.is_none());
@@ -117,6 +129,184 @@ fn dedicated_input_requires_explicit_confirmation_without_opening_a_port() {
     send(&mut app, Msg::Input(Action::Select("COM8".into())));
     assert!(!app.input.as_ref().unwrap().ready());
     render(&app, "input");
-    send(&mut app, Msg::Input(Action::Back));
+    send(&mut app, Msg::Mode(Mode::Demo));
     assert!(app.input.is_none());
+}
+
+#[test]
+fn live_start_pause_step_fault_reset_and_reopen_exact_packets() {
+    use live::Action::*;
+    let (mut app, _) = App::start(None);
+    assert_eq!(app.mode, Mode::Demo);
+    assert!(app.demo.playing && app.input.is_none());
+    assert_eq!(app.matches.len(), 1);
+    assert_eq!(app.record().unwrap().direction, Direction::Tx);
+    render(&app, "opening");
+    for _ in 0..10 {
+        send(&mut app, Msg::Demo(Tick));
+    }
+    assert_eq!(app.matches.len(), 11);
+    assert_eq!(app.record().unwrap().label, "Показания");
+    assert_eq!(app.selected, 10);
+    render(&app, "live");
+    send(&mut app, Msg::Field(8));
+    send(&mut app, Msg::Demo(Tick));
+    assert_eq!(app.field, 8);
+    assert!(!app.demo.playing);
+    assert_eq!(app.selected, 10);
+    render(&app, "section");
+    send(&mut app, Msg::Select(1));
+    assert_eq!(app.field, 0);
+    send(&mut app, Msg::Demo(Tick));
+    assert!(!app.demo.playing);
+    assert_eq!(app.matches.len(), 11);
+    let r = app.record().unwrap();
+    let decoded = serial_diagnostics::explain(r, &app.current().unwrap().session.settings);
+    assert_eq!(decoded.fields[0].bytes, [0x3c, 0x01]);
+    assert!(decoded.message.contains("1580,0"));
+    send(&mut app, Msg::Demo(Next));
+    assert_eq!(app.record().unwrap().label, "Счётчики");
+    assert!(!app.demo.playing);
+    send(&mut app, Msg::Resize(MIN));
+    render(&app, "tiny");
+    send(&mut app, Msg::Demo(Fault));
+    send(&mut app, Msg::Demo(Toggle));
+    send(&mut app, Msg::Demo(Tick));
+    assert_eq!(app.record().unwrap().direction, Direction::Tx);
+    send(&mut app, Msg::Demo(Tick));
+    assert_eq!(app.record().unwrap().status, Status::Crc);
+    assert!(!app.demo.link.fault_armed);
+    send(&mut app, Msg::Filter(Filter::Issues));
+    assert_eq!(app.matches.len(), 1);
+    render(&app, "tiny-fault");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("live.zip");
+    let snapshot = app.current().unwrap().clone();
+    serial_diagnostics::save(&path, &snapshot.session, &snapshot.analysis.summary()).unwrap();
+    send(&mut app, Msg::Mode(Mode::Analyze));
+    render(&app, "open");
+    let loaded = Data::read(path).unwrap();
+    assert_eq!(loaded.session, snapshot.session);
+    assert_eq!(loaded.analysis.summary(), snapshot.analysis.summary());
+    send(&mut app, Msg::Loaded(Ok(Some(loaded))));
+    send(&mut app, Msg::Demo(Tick));
+    assert_eq!(app.mode, Mode::Analyze);
+    assert_eq!(app.matches.len(), 14);
+    send(&mut app, Msg::Mode(Mode::Demo));
+    send(&mut app, Msg::Demo(Restart('B')));
+    send(&mut app, Msg::Demo(Tick));
+    assert_eq!(app.matches.len(), 2);
+    assert_eq!(
+        app.current().unwrap().session.settings.profile.as_deref(),
+        Some("B")
+    );
+    send(&mut app, Msg::Resize(START));
+    render(&app, "profile-b");
+    send(&mut app, Msg::Mode(Mode::Analyze));
+    assert_eq!(app.current().unwrap().session, snapshot.session);
+}
+
+#[test]
+fn passive_preview_joins_reads_keeps_recording_while_pinned_and_finishes_in_analysis() {
+    use input::Action::*;
+    let (mut app, _) = App::start(None);
+    send(&mut app, Msg::Mode(Mode::Capture));
+    ports(&mut app, &["COM8"]);
+    send(&mut app, Msg::Input(Select("COM8".into())));
+    send(&mut app, Msg::Input(Confirm(true)));
+    // Do not execute the I/O task. Supply the reads a worker would have sent.
+    send(&mut app, Msg::Input(Start));
+    assert!(app.capturing());
+    let (tx, rx) = std::sync::mpsc::channel();
+    app.input.as_mut().unwrap().incoming = Some(rx);
+    let mut session = serial_diagnostics::demo('A', 1, None).unwrap();
+    session.settings = serial_diagnostics::Settings::new(Origin::Serial);
+    let raw: Vec<_> = session
+        .chunks
+        .iter()
+        .flat_map(|c| c.bytes.clone())
+        .collect();
+    let chunk = |bytes: &[u8]| serial_diagnostics::Chunk {
+        direction: Direction::Unknown,
+        at_us: Some(0),
+        bytes: bytes.to_vec(),
+    };
+    session.chunks = vec![chunk(&raw[..6]), chunk(&raw[6..14]), chunk(&raw[14..])];
+    tx.send(session.chunks[0].clone()).unwrap();
+    send(&mut app, Msg::Input(Tick));
+    assert_eq!(app.current().unwrap().analysis.bytes, 6);
+    assert_eq!(app.current().unwrap().analysis.partial, 0);
+    assert!(app.matches.is_empty());
+    render(&app, "partial");
+    tx.send(session.chunks[1].clone()).unwrap();
+    send(&mut app, Msg::Input(Tick));
+    send(&mut app, Msg::Select(0));
+    tx.send(session.chunks[2].clone()).unwrap();
+    send(&mut app, Msg::Input(Tick));
+    for action in [
+        Msg::Mode(Mode::Analyze),
+        Msg::Mode(Mode::Demo),
+        Msg::Browse,
+        Msg::Export,
+        Msg::Load("ignored.zip".into()),
+    ] {
+        send(&mut app, action);
+        assert!(app.capturing() && app.busy.is_none());
+    }
+    assert_eq!(app.selected, 0);
+    assert_eq!(app.matches.len(), 3);
+    render(&app, "capturing");
+    send(&mut app, Msg::Follow);
+    assert_eq!(app.selected, 2);
+    send(&mut app, Msg::Input(Stop));
+    assert!(app.input.as_ref().unwrap().stopping());
+    let data = Data::from_session("COM8".into(), session).unwrap();
+    assert_eq!(
+        app.current().unwrap().analysis.summary(),
+        data.analysis.summary()
+    );
+    send(&mut app, Msg::Captured(Ok((data, None))));
+    assert_eq!(app.mode, Mode::Analyze);
+    assert!(app.busy.is_some());
+    send(&mut app, Msg::Saved(Ok(None)));
+    assert!(app.busy.is_none());
+    assert_eq!(app.current().unwrap().session.chunks.len(), 3);
+}
+
+#[test]
+fn canceled_browse_and_stale_port_lookup_do_not_break_setup() {
+    let (mut app, _) = App::start(None);
+    send(&mut app, Msg::Mode(Mode::Capture));
+    let token = app.input.as_ref().unwrap().stop.clone();
+    send(&mut app, Msg::Browse);
+    send(&mut app, Msg::Loaded(Ok(None)));
+    assert_eq!(app.mode, Mode::Analyze);
+    assert!(app.input.is_none());
+    send(&mut app, Msg::Mode(Mode::Capture));
+    send(
+        &mut app,
+        Msg::Input(input::Action::Listed(token, Ok(vec!["stale".into()]))),
+    );
+    assert!(app.input.as_ref().unwrap().loading);
+    ports(&mut app, &["COM1"]);
+    assert_eq!(app.input.as_ref().unwrap().ports, ["COM1"]);
+}
+
+#[test]
+fn interrupted_session_stays_available_for_export_with_warning() {
+    let mut app = App::default();
+    let data = Data::from_session(
+        "COM1".into(),
+        serial_diagnostics::demo('B', 1, None).unwrap(),
+    )
+    .unwrap();
+    send(
+        &mut app,
+        Msg::Captured(Ok((data, Some("Соединение прервано".into())))),
+    );
+    assert_eq!(app.mode, Mode::Analyze);
+    assert!(app.notice.as_ref().unwrap().is_err());
+    assert_eq!(app.current().unwrap().analysis.rx, 2);
+    send(&mut app, Msg::Export);
+    assert!(app.busy.is_some());
 }

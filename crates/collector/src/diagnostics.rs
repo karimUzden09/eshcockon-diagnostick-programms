@@ -4,6 +4,7 @@ use crate::{Config, emulator::Emulator, wire};
 use eshkakon_telemetry::Source;
 
 pub const START: u8 = wire::START;
+pub const ESC: u8 = wire::ESC;
 pub const HOST: u8 = wire::HOST;
 pub const STATION: u8 = wire::STATION;
 
@@ -37,20 +38,42 @@ pub fn journal_packet(bytes: &[u8]) -> Result<Packet, Fault> {
     wire::check_packet(bytes).map(inspect)
 }
 
+/// A software-only link. Only this link can construct its neutral read request.
+pub struct DemoLink {
+    profile: Source,
+    device: Emulator,
+}
+
+impl DemoLink {
+    pub fn new(profile: Source) -> Self {
+        Self {
+            profile,
+            device: Emulator::new(&Config {
+                profile,
+                ..Config::default()
+            }),
+        }
+    }
+
+    pub fn request(&self, seq: u8) -> Vec<u8> {
+        wire::Frame::request(self.profile, seq, false).encode()
+    }
+
+    pub fn reply(&mut self, seq: u8, corrupt_reading: bool) -> Vec<u8> {
+        self.device.respond(&self.request(seq), corrupt_reading)
+    }
+}
+
 /// One ordinary synthetic poll and both responses. The caller cannot supply
 /// a command, change outputs or direct the bytes to the serial transport.
 pub fn emulated_rounds(
     profile: Source,
     fault_every: Option<u32>,
 ) -> impl Iterator<Item = (Vec<u8>, Vec<u8>)> {
-    let mut device = Emulator::new(&Config {
-        profile,
-        fault_every: fault_every.filter(|&n| n > 0).map(u64::from),
-        ..Config::default()
-    });
-    (0..=u8::MAX).cycle().map(move |seq| {
-        let request = wire::Frame::request(profile, seq, false).encode();
-        let reply = device.exchange(&request);
-        (request, reply)
+    let mut link = DemoLink::new(profile);
+    (0_u64..).map(move |cycle| {
+        let seq = cycle as u8;
+        let bad = fault_every.is_some_and(|n| n != 0 && (cycle + 1).is_multiple_of(u64::from(n)));
+        (link.request(seq), link.reply(seq, bad))
     })
 }

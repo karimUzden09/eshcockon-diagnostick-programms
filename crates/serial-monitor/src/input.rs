@@ -1,23 +1,24 @@
 //! Input is always opt-in. Opening a recording or a demo never enumerates ports.
-use super::{App, Data, Msg, blocking};
+use super::{App, Data, Mode, Msg, blocking, live::Feed};
 use iced::Task;
+use serial_diagnostics::{Chunk, Origin, Settings};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
+    mpsc,
 };
 use std::time::Instant;
 
 #[derive(Debug, Clone)]
 pub enum Action {
     List,
-    Available(Result<Vec<String>, String>),
+    Listed(Arc<AtomicBool>, Result<Vec<String>, String>),
     Select(String),
     Seconds(u64),
     Confirm(bool),
     Start,
     Tick,
     Stop,
-    Back,
 }
 
 pub const DURATIONS: [u64; 5] = [10, 30, 60, 180, 300];
@@ -31,7 +32,9 @@ pub struct Form {
     pub started: Option<Instant>,
     pub status: Option<String>,
     pub loading: bool,
-    stop: Arc<AtomicBool>,
+    pub preview: Option<Feed>,
+    pub incoming: Option<mpsc::Receiver<Chunk>>,
+    pub(super) stop: Arc<AtomicBool>,
 }
 
 impl Drop for Form {
@@ -52,8 +55,50 @@ impl Form {
         self.stop.load(Ordering::Relaxed)
     }
 
+    pub fn failed(app: &mut App, e: String) -> Task<Msg> {
+        if let Some(f) = &mut app.input {
+            f.preview = None;
+            f.incoming = None;
+            f.started = None;
+            f.status = Some(e);
+            f.confirmed = false;
+            f.stop = Arc::default();
+        }
+        app.reset_view();
+        Task::none()
+    }
+
+    fn drain(app: &mut App) -> Task<Msg> {
+        let Some(form) = app.input.as_mut() else {
+            return Task::none();
+        };
+        let (Some(feed), Some(incoming)) = (&mut form.preview, &form.incoming) else {
+            return Task::none();
+        };
+        let start = feed.data.analysis.frames.len();
+        // Keep the UI responsive after a burst. The worker enforces the session's
+        // byte and read caps independently of the preview and never waits on it.
+        for chunk in incoming.try_iter().take(1024) {
+            if let Err(e) = feed.push(chunk) {
+                form.incoming = None;
+                app.notice = Some(Err(e));
+                break;
+            }
+        }
+        if feed.data.analysis.frames.len() != start {
+            app.extend_matches(start);
+            if app.follow {
+                return iced::widget::operation::snap_to(
+                    "inspector",
+                    iced::widget::scrollable::RelativeOffset::START,
+                );
+            }
+        }
+        Task::none()
+    }
+
     pub fn handle(app: &mut App, action: Action) -> Task<Msg> {
-        if app.busy.is_some() {
+        if app.busy.is_some() || app.mode != Mode::Capture {
             return Task::none();
         }
         if matches!(action, Action::List)
@@ -66,12 +111,15 @@ impl Form {
                 seconds: 60,
                 status: Some("Поиск доступных портов…".into()),
                 loading: true,
-                ports: Vec::new(),
+                ports: vec![],
                 port: None,
                 confirmed: false,
                 started: None,
+                preview: None,
+                incoming: None,
                 stop: Arc::default(),
             });
+            let token = app.input.as_ref().unwrap().stop.clone();
             return Task::perform(
                 blocking(|| {
                     com_port_reader::list_ports().map(|list| {
@@ -80,7 +128,7 @@ impl Form {
                             .collect()
                     })
                 }),
-                |r| Msg::Input(Action::Available(r)),
+                move |r| Msg::Input(Action::Listed(token.clone(), r)),
             );
         }
         let Some(form) = &mut app.input else {
@@ -89,11 +137,14 @@ impl Form {
         if form.started.is_some() {
             if matches!(action, Action::Stop) {
                 form.stop.store(true, Ordering::Relaxed);
+            } else if matches!(action, Action::Tick) {
+                return Self::drain(app);
             }
             return Task::none();
         }
         match action {
-            Action::Available(result) => {
+            Action::Listed(token, _) if !Arc::ptr_eq(&token, &form.stop) => {}
+            Action::Listed(_, result) => {
                 form.status = None;
                 form.loading = false;
                 form.port = None;
@@ -103,7 +154,6 @@ impl Form {
                     Err(error) => form.status = Some(error),
                 }
             }
-            Action::Back => app.input = None,
             Action::Select(port) => {
                 form.port = Some(port);
                 form.confirmed = false;
@@ -116,19 +166,31 @@ impl Form {
                 };
                 let seconds = form.seconds;
                 let cancel = Arc::clone(&form.stop);
+                let (tx, rx) = mpsc::channel();
+                let mut settings = Settings::new(Origin::Serial);
+                settings.port = Some(port.clone());
+                settings.baud = Some(28800);
+                settings.format = Some("8N2".into());
+                form.incoming = Some(rx);
+                form.preview = Some(Feed::new(port.clone(), settings));
                 form.started = Some(Instant::now());
+                app.reset_view();
                 return Task::perform(
                     blocking(move || {
-                        let session =
-                            com_port_reader::record(std::path::Path::new(&port), seconds, &cancel)?;
-                        let analysis = serial_diagnostics::analyze(&session)?;
-                        Ok(Some(Arc::new(Data {
-                            name: port,
-                            session,
-                            analysis,
-                        })))
+                        let capture = com_port_reader::record_with_preview(
+                            std::path::Path::new(&port),
+                            seconds,
+                            &cancel,
+                            |c| {
+                                let _ = tx.send(c.clone());
+                            },
+                        )?;
+                        Ok((
+                            Data::from_session(port, capture.session)?,
+                            capture.interrupted,
+                        ))
                     }),
-                    Msg::Loaded,
+                    Msg::Captured,
                 );
             }
             _ => {}

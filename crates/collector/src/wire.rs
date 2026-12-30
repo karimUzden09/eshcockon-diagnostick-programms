@@ -2,7 +2,7 @@
 use eshkakon_telemetry::Source;
 
 pub(crate) const START: u8 = 0xaa;
-const ESC: u8 = 0x55;
+pub(crate) const ESC: u8 = 0x55;
 const RESERVED: [u8; 4] = [START, ESC, 0xbb, 0xcc];
 pub(crate) const HOST: u8 = 0x12;
 pub(crate) const STATION: u8 = 0x1a;

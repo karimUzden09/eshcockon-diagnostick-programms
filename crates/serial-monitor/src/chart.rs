@@ -69,7 +69,7 @@ impl canvas::Program<Msg> for Map<'_> {
         _: mouse::Cursor,
     ) -> Vec<Geometry> {
         let mut frame = Frame::new(renderer, bounds.size());
-        let Some(data) = &self.0.data else {
+        let Some(data) = self.0.current() else {
             return vec![];
         };
         let indices = &self.0.matches;

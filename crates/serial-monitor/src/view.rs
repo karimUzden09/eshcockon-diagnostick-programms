@@ -20,6 +20,7 @@ const DIM: Color = color!(0x152436);
 const DARK: Color = color!(0x072721);
 const GOLD: Color = color!(0xffc767);
 const ROW: f32 = 34.;
+const LIVE_ROW: f32 = 69.;
 
 type Item<'a> = Element<'a, Msg>;
 
@@ -146,47 +147,59 @@ impl App {
         self.size.height < 640.
     }
     fn rows(&self) -> usize {
-        ((self.size.height - if self.small() { 302. } else { 376. }) / ROW)
-            .floor()
-            .max(3.) as usize
+        let row_height = if self.mode == Mode::Analyze {
+            ROW
+        } else {
+            LIVE_ROW
+        };
+        let reserved = match (self.mode, self.small()) {
+            (Mode::Analyze, true) => 302.,
+            (Mode::Analyze, false) => 378.,
+            (_, true) => 269.,
+            (_, false) => 336.,
+        };
+        ((self.size.height - reserved) / row_height).floor().max(2.) as usize
     }
     fn top(&self) -> Item<'_> {
-        let ready = self.busy.is_none();
-        let demo = |label: &str, p, fault| {
+        let ready = self.busy.is_none() && !self.capturing();
+        let tab = |label: &str, mode| {
+            let active = mode == self.mode;
             btn(
                 label,
-                ready.then_some(Msg::Load(Source::Demo(p, fault))),
-                DIM,
-                if fault { GOLD } else { INK },
+                ready.then_some(Msg::Mode(mode)),
+                if active { SELECT } else { Color::TRANSPARENT },
+                if active { RX } else { MUTED },
             )
         };
+        let narrow = self.compact();
         let mut header = row![
             canvas(chart::Mark).width(32).height(32),
-            bold("Serial Monitor", 20, INK),
+            bold("Serial Monitor", if narrow { 17 } else { 20 }, INK),
+            space().width(Fill),
+            tab(
+                if narrow {
+                    "Живое демо"
+                } else {
+                    "Живая демонстрация"
+                },
+                Mode::Demo
+            ),
+            tab(
+                if narrow {
+                    "Запись"
+                } else {
+                    "Запись с порта"
+                },
+                Mode::Capture
+            ),
+            tab("Анализ записи", Mode::Analyze),
             space().width(Fill)
         ]
         .align_y(Center)
-        .spacing(10);
-        if !self.compact() {
-            header = header.push(txt("Эмулятор", 13, MUTED));
-        }
-        header = header
-            .push(
-                row![
-                    demo("Демо A", 'A', false),
-                    demo("Демо B", 'B', false),
-                    demo("Сбой CRC", 'A', true)
-                ]
-                .spacing(4),
-            )
-            .push(btn(
-                "Запись",
-                ready.then_some(Msg::Input(input::Action::List)),
-                RAISED,
-                TX,
-            ))
-            .push(btn(
-                if self.compact() {
+        .spacing(if narrow { 4 } else { 10 });
+        if self.mode == Mode::Analyze {
+            header = header.push(btn(
+                if narrow {
                     "Открыть"
                 } else {
                     "Открыть файл"
@@ -194,23 +207,160 @@ impl App {
                 ready.then_some(Msg::Browse),
                 RAISED,
                 INK,
-            ))
-            .push(btn(
-                if self.compact() {
+            ));
+        }
+        if self.mode != Mode::Capture {
+            header = header.push(btn(
+                if narrow {
                     "В ZIP"
                 } else {
                     "Сохранить ZIP"
                 },
-                (ready && self.data.is_some()).then_some(Msg::Export),
+                (ready && self.current().is_some()).then_some(Msg::Export),
                 RX,
                 DARK,
             ));
+        }
         container(header)
-            .height(if self.small() { 52 } else { 64 })
             .center_y(if self.small() { 52 } else { 64 })
-            .padding([0, 20])
+            .padding([0, if narrow { 12 } else { 20 }])
             .width(Fill)
             .style(|_| surface(PANEL, EDGE, 0.))
+            .into()
+    }
+    fn live_bar<'a>(&'a self, data: &'a Data) -> Item<'a> {
+        use live::Action::*;
+        let compact = self.compact();
+        let mut content = widget::Row::new()
+            .align_y(Center)
+            .spacing(if compact { 6 } else { 10 });
+        if let Some(form) = &self.input {
+            let left = form
+                .seconds
+                .saturating_sub(form.started.unwrap().elapsed().as_secs());
+            content = content
+                .push(chip(
+                    if form.stopping() {
+                        "Остановка…"
+                    } else {
+                        "Идёт запись"
+                    },
+                    BAD,
+                ))
+                .push(bold(
+                    short(&data.name, if compact { 13 } else { 28 }),
+                    15,
+                    INK,
+                ))
+                .push(txt(format!("Осталось {left} с"), 13, MUTED))
+                .push(space().width(Fill))
+                .push(btn(
+                    "Завершить запись",
+                    (!form.stopping()).then_some(Msg::Input(input::Action::Stop)),
+                    RAISED,
+                    BAD,
+                ));
+        } else {
+            let d = &self.demo;
+            let source = if d.playing {
+                "Идёт обмен"
+            } else {
+                "Пауза"
+            };
+            let profile = |p: char| {
+                btn(
+                    &p.to_string(),
+                    Some(Msg::Demo(Restart(p))),
+                    if d.profile == p { SELECT } else { DIM },
+                    if d.profile == p { TX } else { MUTED },
+                )
+            };
+            let fault = d.link.fault_armed;
+            content = content.push(chip(source, if d.playing { RX } else { GOLD }));
+            if !compact {
+                content = content.push(bold("ЭЛЕС-320", 16, INK));
+            }
+            content = content
+                .push(txt("Профиль", 13, MUTED))
+                .push(row![profile('A'), profile('B')].spacing(3))
+                .push(space().width(Fill))
+                .push(btn(
+                    if d.playing {
+                        "Пауза"
+                    } else {
+                        "Продолжить"
+                    },
+                    Some(Msg::Demo(Toggle)),
+                    RX,
+                    DARK,
+                ))
+                .push(btn(
+                    if compact {
+                        "Шаг"
+                    } else {
+                        "Один пакет"
+                    },
+                    Some(Msg::Demo(Next)),
+                    RAISED,
+                    INK,
+                ))
+                .push(btn(
+                    if fault {
+                        "Отменить сбой"
+                    } else {
+                        "Сбой CRC"
+                    },
+                    Some(Msg::Demo(Fault)),
+                    RAISED,
+                    GOLD,
+                ))
+                .push(btn(
+                    "Заново",
+                    Some(Msg::Demo(Restart(d.profile))),
+                    RAISED,
+                    INK,
+                ));
+        }
+        let mut body = column![content].spacing(10);
+        if !self.small() {
+            let hint = if self.capturing() {
+                if data.analysis.frames.is_empty() && data.analysis.bytes > 0 {
+                    "Поступают байты. Ждём полный пакет."
+                } else if data.analysis.bytes == 0 {
+                    "Ждём первые байты. Монитор слушает вход и ничего не отправляет."
+                } else {
+                    "Выберите пакет для разбора. Запись продолжится."
+                }
+            } else if self.demo.link.fault_armed {
+                "Ближайший ответ с показаниями придёт с ошибкой CRC."
+            } else if self.demo.playing {
+                "Компьютер запрашивает данные. Эмулятор присылает показания и счётчики."
+            } else {
+                "Выберите строку в расшифровке, чтобы подсветить её байты."
+            };
+            let a = &data.analysis;
+            body = body.push(
+                row![
+                    txt(hint, 13, MUTED),
+                    space().width(Fill),
+                    bold(format!("{} TX", a.tx), 13, TX),
+                    bold(format!("{} RX", a.rx), 13, RX),
+                    bold(format!("{} Б", a.bytes), 13, INK),
+                    bold(
+                        format!("Ошибок  {}", a.errors()),
+                        13,
+                        if a.errors() == 0 { MUTED } else { BAD }
+                    )
+                ]
+                .align_y(Center)
+                .spacing(14),
+            );
+        }
+        container(body)
+            .center_y(if self.small() { 59 } else { 85 })
+            .padding([0, 14])
+            .width(Fill)
+            .style(panel)
             .into()
     }
     fn overview<'a>(&'a self, data: &'a Data) -> Item<'a> {
@@ -337,27 +487,94 @@ impl App {
         .align_y(Center);
         let count = self.matches.len();
         let rows = self.rows();
-        let start = self.selected / rows * rows;
+        let live = self.mode != Mode::Analyze;
+        let height = if live { LIVE_ROW } else { ROW };
+        let page = self.selected / rows * rows;
+        let start = if live && self.follow {
+            count.saturating_sub(rows)
+        } else if live {
+            page.min(count.saturating_sub(rows))
+        } else {
+            page
+        };
         let end = (start + rows).min(count);
-        let mut list = column![
-            container(controls).padding([10, 12]),
-            container(self.columns(None))
-                .padding([0, 14])
-                .center_y(32)
-                .width(Fill)
-                .style(|_| container::Style::default().background(DIM)),
-        ];
+        let mut list = column![container(controls).padding([10, 12])];
+        if !live {
+            list = list.push(
+                container(self.columns(None))
+                    .padding([0, 14])
+                    .center_y(32)
+                    .width(Fill)
+                    .style(|_| container::Style::default().background(DIM)),
+            );
+        }
         for i in start..end {
             let record = self.matches[i];
-            let entry = self.columns(Some((record, &data.analysis.frames[record])));
+            let r = &data.analysis.frames[record];
+            let entry = if live {
+                let (dir, color) = direction(r);
+                let (status, tint) = signal(r);
+                let explanation = serial_diagnostics::explain(r, &data.session.settings);
+                let source = match r.direction {
+                    Direction::Tx => "ПК → ЭЛЕС-320",
+                    Direction::Rx => "ЭЛЕС-320 → ПК",
+                    Direction::Unknown => "Вход",
+                };
+                let limit = if self.compact() { 13 } else { 17 };
+                let tail = if r.bytes.len() > limit { " …" } else { "" };
+                let title = if self.compact() {
+                    &r.label
+                } else {
+                    &explanation.title
+                };
+                let packet = column![
+                    row![
+                        bold(format!("{source}   {dir}"), 12, color),
+                        mono(r.at_us.map(elapsed).unwrap_or_default(), 12, MUTED),
+                        space().width(Fill),
+                        bold(status, 12, tint)
+                    ]
+                    .spacing(10)
+                    .align_y(Center),
+                    row![
+                        bold(title, 14, INK),
+                        space().width(Fill),
+                        txt(
+                            if r.direction == Direction::Tx {
+                                explanation
+                                    .fields
+                                    .get(1)
+                                    .map_or_else(String::new, |f| format!("{} входов", f.value))
+                            } else {
+                                explanation
+                                    .fields
+                                    .first()
+                                    .map_or_else(String::new, |f| f.value.clone())
+                            },
+                            14,
+                            color
+                        )
+                    ]
+                    .align_y(Center),
+                    mono(
+                        format!("{}{tail}", hex(&r.bytes[..limit.min(r.bytes.len())])),
+                        12,
+                        MUTED
+                    )
+                ]
+                .spacing(3);
+                Element::from(container(packet).width(Fill))
+            } else {
+                self.columns(Some((record, r)))
+            };
             let chosen = i == self.selected;
-            let bar = container(space()).height(ROW).width(3).style(move |_| {
+            let bar = container(space()).height(height).width(3).style(move |_| {
                 container::Style::default().background(if chosen { TX } else { Color::TRANSPARENT })
             });
             let cells = row![bar, space().width(11), entry, space().width(14)].align_y(Center);
             list = list.push(
                 button(cells)
-                    .height(ROW)
+                    .height(height)
                     .width(Fill)
                     .clip(true)
                     .padding(0)
@@ -380,30 +597,24 @@ impl App {
             );
         }
         if count == 0 {
-            let empty = if data.analysis.frames.is_empty() {
+            let empty = if self.capturing() && data.analysis.frames.is_empty() {
+                "Ждём первый полный пакет…"
+            } else if data.analysis.frames.is_empty() {
                 "В записи нет кадров"
+            } else if self.filter == Filter::Issues && self.search.is_empty() {
+                "Ошибок пока нет"
             } else {
                 "Ничего не найдено"
             };
-            list = list.push(
-                container(
-                    column![
-                        txt(empty, 15, MUTED),
-                        if data.analysis.frames.is_empty() {
-                            btn("Открыть файл", Some(Msg::Browse), RAISED, INK)
-                        } else {
-                            btn("Сбросить фильтры", Some(Msg::Clear), RAISED, INK)
-                        }
-                    ]
-                    .spacing(12)
-                    .align_x(Center),
-                )
-                .center(Fill),
-            );
+            let mut message = column![txt(empty, 15, MUTED)].spacing(12).align_x(Center);
+            if !data.analysis.frames.is_empty() {
+                message = message.push(btn("Сбросить фильтры", Some(Msg::Clear), RAISED, INK));
+            }
+            list = list.push(container(message).center(Fill));
         } else {
             list = list.push(space().height(Fill));
         }
-        let nav = row![
+        let mut nav = row![
             txt(
                 if count == 0 {
                     "0 записей".into()
@@ -414,16 +625,25 @@ impl App {
                 MUTED
             ),
             space().width(Fill),
-            btn(
-                "Назад",
-                (start > 0).then_some(Msg::Select(start.saturating_sub(rows))),
-                DIM,
-                INK
-            ),
-            btn("Далее", (end < count).then_some(Msg::Select(end)), DIM, INK)
         ]
         .spacing(6)
         .align_y(Center);
+        if self.capturing() && !self.follow {
+            nav = nav.push(btn("К новым", Some(Msg::Follow), SELECT, RX));
+        }
+        nav = nav
+            .push(btn(
+                "Назад",
+                (start > 0).then_some(Msg::Select(start.saturating_sub(1))),
+                DIM,
+                INK,
+            ))
+            .push(btn(
+                "Далее",
+                (end < count).then_some(Msg::Select(end)),
+                DIM,
+                INK,
+            ));
         container(list.push(line()).push(container(nav).padding([7, 12])))
             .width(Fill)
             .height(Fill)
@@ -496,54 +716,163 @@ impl App {
                 body = body.push(txt(short(note, 500), 14, MUTED));
             }
         } else if let Some(r) = self.record() {
-            title = format!("Кадр  {:03}", self.matches[self.selected] + 1);
+            title = format!("Пакет  {:03}", self.matches[self.selected] + 1);
             let (dir, color) = direction(r);
             let (check, tint) = signal(r);
-            let mut tags = row![chip(dir, color), chip(check, tint), space().width(Fill)]
-                .spacing(8)
-                .align_y(Center);
-            if let Some(t) = r.at_us {
+            let who = match (r.direction, r.mismatch) {
+                (Direction::Tx, false) => "От компьютера",
+                (Direction::Rx, false) => "К компьютеру",
+                _ => "Направление неясно",
+            };
+            let decoded = serial_diagnostics::explain(r, &data.session.settings);
+            let mut tags = row![
+                chip(dir, color),
+                txt(who, 13, color),
+                space().width(Fill),
+                chip(check, tint)
+            ]
+            .spacing(7)
+            .align_y(Center);
+            if !self.compact()
+                && let Some(t) = r.at_us
+            {
                 tags = tags.push(mono(elapsed(t), 12, MUTED));
             }
-            body = body.push(tags).push(bold(&r.label, 20, INK)).push(txt(
-                r.detail.replace(" Б", "\u{a0}Б"),
-                14,
-                MUTED,
-            ));
-            if let (Some(from), Some(to), Some(seq)) = (r.from, r.to, r.seq) {
-                body = body.push(
+            body = body
+                .spacing(9)
+                .push(tags)
+                .push(bold(&decoded.title, 19, INK))
+                .push(txt(
+                    &decoded.message,
+                    15,
+                    if r.status == Status::Valid { INK } else { BAD },
+                ))
+                .push(
                     row![
-                        mono(format!("0x{from:02X} → 0x{to:02X}"), 14, TX),
+                        bold(format!("Исходные байты  ·  {} Б", r.bytes.len()), 13, MUTED),
                         space().width(Fill),
-                        mono(format!("SEQ {seq:02X}"), 14, INK)
+                        btn("Копировать", Some(Msg::Copy), DIM, TX)
                     ]
                     .align_y(Center),
                 );
-            }
-            body = body.push(line()).push(
-                row![
-                    bold(format!("HEX   ·   {} Б", r.bytes.len()), 13, INK),
-                    space().width(Fill),
-                    btn("Копировать", Some(Msg::Copy), DIM, TX)
-                ]
-                .align_y(Center),
-            );
-            let mut dump = widget::Column::new().spacing(7);
-            for (i, chunk) in r.bytes.chunks(8).enumerate() {
-                dump = dump.push(
-                    row![
-                        mono(format!("{:04X}", i * 8), 12, MUTED).width(43),
-                        mono(hex(chunk), 14, INK)
-                    ]
-                    .align_y(Center),
-                );
+            let focus = decoded.fields.get(self.field);
+            let per_line = if self.compact() { 10 } else { 14 };
+            let mut dump = widget::Column::new().spacing(4);
+            for (i, chunk) in r.bytes.chunks(per_line).enumerate() {
+                let size = if self.compact() { 13 } else { 14 };
+                let start = i * per_line;
+                let Some(field) =
+                    focus.filter(|f| f.wire.end > start && f.wire.start < start + chunk.len())
+                else {
+                    dump = dump.push(mono(hex(chunk), size, INK));
+                    continue;
+                };
+                let spans = chunk
+                    .iter()
+                    .enumerate()
+                    .map(|(j, b)| {
+                        let space = if j + 1 == chunk.len() { "" } else { " " };
+                        let span = widget::span::<(), _>(format!("{b:02X}{space}"));
+                        if field.wire.contains(&(start + j)) {
+                            span.color(DARK).background(RX)
+                        } else {
+                            span.color(INK)
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                dump = dump.push(widget::rich_text(spans).font(Font::MONOSPACE).size(size));
             }
             body = body.push(
                 container(dump)
-                    .padding(12)
+                    .padding(10)
                     .width(Fill)
                     .style(|_| surface(BG, EDGE, 7.)),
             );
+            if !decoded.fields.is_empty() {
+                if let Some(field) = focus {
+                    let raw = field
+                        .raw
+                        .filter(|n| field.value != n.to_string())
+                        .map_or_else(String::new, |n| format!("код {n}  →  "));
+                    body = body.push(bold(
+                        format!(
+                            "{}   ·   {}  →  {raw}{}",
+                            field.name,
+                            hex(&field.bytes),
+                            field.value
+                        ),
+                        13,
+                        RX,
+                    ));
+                }
+                let w = if self.compact() { 89 } else { 111 };
+                body = body
+                    .push(
+                        container(
+                            row![
+                                bold("Расшифровка", 13, INK).width(Fill),
+                                txt("Байты", 12, MUTED).width(w),
+                                txt("Значение", 12, MUTED).width(w)
+                            ]
+                            .spacing(6),
+                        )
+                        .padding([0, 5]),
+                    )
+                    .push(line());
+                let mut fields = widget::Column::new();
+                for (idx, field) in decoded.fields.iter().enumerate() {
+                    let selected = idx == self.field;
+                    fields = fields.push(
+                        button(
+                            row![
+                                txt(&field.name, 13, INK).width(Fill),
+                                mono(hex(&field.bytes), if self.compact() { 12 } else { 13 }, TX)
+                                    .width(w),
+                                bold(&field.value, 13, RX).width(w)
+                            ]
+                            .spacing(6)
+                            .align_y(Center),
+                        )
+                        .width(Fill)
+                        .padding([5, 5])
+                        .style(move |_, status| button::Style {
+                            background: Some(
+                                if selected {
+                                    SELECT
+                                } else if status == button::Status::Hovered {
+                                    RAISED
+                                } else {
+                                    Color::TRANSPARENT
+                                }
+                                .into(),
+                            ),
+                            border: Border {
+                                radius: 4.0.into(),
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        })
+                        .on_press(Msg::Field(idx)),
+                    );
+                }
+                body = body.push(fields);
+                body = body.push(txt(
+                    "Нажмите на строку, чтобы подсветить байты в пакете. В таблице экранирование уже снято.",
+                    12,
+                    MUTED,
+                ));
+            }
+            body = body.push(line()).push(txt(&r.detail, 13, MUTED));
+            if let (Some(from), Some(to), Some(seq)) = (r.from, r.to, r.seq) {
+                body = body.push(
+                    row![
+                        mono(format!("0x{from:02X} → 0x{to:02X}"), 13, TX),
+                        space().width(Fill),
+                        mono(format!("SEQ {seq:02X}"), 13, INK)
+                    ]
+                    .align_y(Center),
+                );
+            }
             body = body.push(txt(
                 format!(
                     "Смещение  0x{:06X}   ·   Фрагментов  {}",
@@ -561,8 +890,33 @@ impl App {
                 ));
             }
         } else {
-            title = "Инспектор".into();
-            body = body.push(txt("Выберите запись в таблице.", 14, MUTED));
+            title = "Расшифровка".into();
+            body = body.push(txt(
+                if self.capturing() {
+                    "После получения полного пакета здесь появятся его байты и расшифровка."
+                } else {
+                    "Выберите запись в таблице."
+                },
+                14,
+                MUTED,
+            ));
+        }
+        if let Some(preview) = self.input.as_ref().and_then(|f| f.preview.as_ref()) {
+            let pending = preview.decoder.pending(Direction::Unknown);
+            if self.follow && !pending.is_empty() {
+                let bytes = &pending[pending.len().saturating_sub(12)..];
+                body = column![
+                    txt(
+                        format!("Получено {} Б вне готовых пакетов", pending.len()),
+                        13,
+                        GOLD
+                    ),
+                    mono(hex(bytes), 12, INK),
+                    line(),
+                    body
+                ]
+                .spacing(8);
+            }
         }
         let heading = row![
             bold(title, 16, INK),
@@ -588,27 +942,59 @@ impl App {
         ];
         container(pane)
             .style(panel)
-            .width((self.size.width * 0.34).clamp(304., 500.))
+            .width((self.size.width * 0.43).clamp(338., 630.))
             .height(Fill)
             .padding(3)
             .into()
     }
 
     pub(super) fn view(&self) -> Item<'_> {
-        if let Some(form) = &self.input {
-            return input_view(form);
-        }
         let gutter = if self.small() { 8 } else { 14 };
         let mut body = widget::Column::new().spacing(gutter);
-        if let Some(data) = &self.data {
-            body = body.push(self.overview(data)).push(
+        if let Some(form) = &self.input
+            && !self.capturing()
+        {
+            return column![self.top(), scrollable(input_view(form)).height(Fill)].into();
+        }
+        if let Some(data) = self.current() {
+            let overview = if self.mode == Mode::Analyze {
+                self.overview(data)
+            } else {
+                self.live_bar(data)
+            };
+            body = body.push(overview).push(
                 row![self.table(data), self.inspect(data)]
                     .spacing(gutter)
                     .height(Fill),
             );
         } else {
             body = body.push(
-                container(txt("Откройте запись или выберите демонстрацию", 16, MUTED)).center(Fill),
+                container(
+                    container(
+                        column![
+                            bold("Анализ записи", 24, INK),
+                            txt(
+                                "Перетащите файл в это окно или выберите его на диске.",
+                                16,
+                                INK
+                            ),
+                            txt(
+                                "Подойдут ZIP сеанса, журнал DOM2000, BIN, RAW или HEX.",
+                                14,
+                                MUTED
+                            ),
+                            row![
+                                btn("Открыть файл", Some(Msg::Browse), RX, DARK),
+                                btn("Перейти к демо", Some(Msg::Mode(Mode::Demo)), RAISED, INK)
+                            ]
+                            .spacing(9)
+                        ]
+                        .spacing(16),
+                    )
+                    .padding(30)
+                    .style(panel),
+                )
+                .center(Fill),
             );
         }
         let status: Item<'_> = if let Some(action) = self.busy {
@@ -628,17 +1014,48 @@ impl App {
             .on_press(Msg::Dismiss)
             .into()
         } else {
-            let hint = if self.data.as_ref().is_some_and(|d| d.analysis.inferred > 0) {
-                "* Направление определено по адресам"
-            } else {
-                "Перетащите BIN, HEX, TXT или ZIP в окно"
+            let (hint, state) = match self.mode {
+                Mode::Demo => (
+                    if self.demo.link.fault_armed {
+                        "Сбой в следующих показаниях"
+                    } else if !self.demo.playing {
+                        "Нажмите «Продолжить» для запуска"
+                    } else if self.small() {
+                        "Нажмите на пакет для паузы"
+                    } else {
+                        "Нажмите на пакет для паузы. Время в демо условное."
+                    },
+                    "Эмулятор   ·   Порт закрыт",
+                ),
+                Mode::Capture => ("* Направление по адресам пакета", "Пассивная запись"),
+                Mode::Analyze => (
+                    if self.data.as_ref().is_some_and(|d| d.analysis.inferred > 0) {
+                        "* Направление определено по адресам"
+                    } else {
+                        "Перетащите BIN, HEX, TXT или ZIP в окно"
+                    },
+                    "Просмотр файла   ·   Порт закрыт",
+                ),
             };
-            row![
-                txt(hint, 13, MUTED),
-                space().width(Fill),
-                txt("Автономный просмотр    ·    Порт закрыт", 13, MUTED)
-            ]
-            .into()
+            let mut footer = row![txt(hint, 13, MUTED), space().width(Fill)].spacing(12);
+            if self.small()
+                && self.mode != Mode::Analyze
+                && let Some(d) = self.current()
+            {
+                let a = &d.analysis;
+                footer = footer.push(txt(
+                    format!(
+                        "{} TX   {} RX   {} Б   Ошибок {}",
+                        a.tx,
+                        a.rx,
+                        a.bytes,
+                        a.errors()
+                    ),
+                    13,
+                    INK,
+                ));
+            }
+            footer.push(txt(state, 13, MUTED)).into()
         };
         let page = body.push(container(status).width(Fill).height(21).align_y(Center));
         column![
@@ -659,92 +1076,62 @@ fn input_view(form: &input::Form) -> Item<'_> {
     let mut body = column![
         row![
             canvas(chart::Mark).width(32).height(32),
-            bold("Запись с выделенного входа", 21, INK)
+            bold("Запись с порта", 21, INK)
         ]
         .spacing(14)
         .align_y(Center),
         line(),
         txt("28 800 бод   ·   8N2   ·   DTR и RTS включены", 15, TX),
     ]
-    .spacing(16);
-    if let Some(start) = form.started {
-        let left = form.seconds.saturating_sub(start.elapsed().as_secs());
-        body = body
-            .push(bold(form.port.as_deref().unwrap_or_default(), 17, INK))
-            .push(txt(
-                if form.stopping() {
-                    "Остановка…".into()
-                } else {
-                    format!("Приём данных   ·   осталось {left} с")
-                },
-                16,
-                RX,
-            ))
-            .push(widget::progress_bar(
-                0.0..=form.seconds as f32,
-                (form.seconds - left) as f32,
-            ))
-            .push(txt(
-                "После остановки выберите, куда сохранить ZIP. Закрытие окна прервёт запись.",
-                14,
-                MUTED,
-            ))
-            .push(btn(
-                "Завершить запись",
-                (!form.stopping()).then_some(Msg::Input(Action::Stop)),
-                RAISED,
-                INK,
-            ));
-    } else {
-        let ports = pick_list(form.ports.as_slice(), form.port.as_ref(), |s| {
-            Msg::Input(Action::Select(s))
-        })
-        .placeholder("Выбрать вход")
-        .width(Fill);
-        let duration = pick_list(input::DURATIONS.as_slice(), Some(form.seconds), |n| {
-            Msg::Input(Action::Seconds(n))
-        })
-        .width(110);
-        body=body.push(txt("Используйте только отдельный вход с копией данных. Открытие меняет параметры порта. Оставьте порт DOM2000 свободным для штатного опроса.",15,GOLD))
+    .spacing(13);
+    let ports = pick_list(form.ports.as_slice(), form.port.as_ref(), |s| {
+        Msg::Input(Action::Select(s))
+    })
+    .placeholder("Выбрать вход")
+    .width(Fill);
+    let duration = pick_list(input::DURATIONS.as_slice(), Some(form.seconds), |n| {
+        Msg::Input(Action::Seconds(n))
+    })
+    .width(110);
+    body=body.push(txt("Подключите отдельный вход с копией данных. Открытие меняет параметры порта. Оставьте порт DOM2000 свободным для штатного опроса.",15,GOLD))
             .push(row![column![label("Порт"),ports].spacing(6).width(Fill),column![label("Секунды"),duration].spacing(6)].spacing(15));
-        if let Some(status) = &form.status {
-            body = body.push(txt(short(status, 96), 14, GOLD));
-        } else if form.ports.is_empty() {
-            body = body.push(txt(
-                "Входы не найдены. Проверьте подключение и обновите список.",
-                14,
-                GOLD,
-            ));
-        }
-        body = body
-            .push(
-                checkbox(form.confirmed)
-                    .label("Это выделенный вход, он не используется DOM2000")
-                    .size(17)
-                    .text_size(15)
-                    .on_toggle(|v| Msg::Input(Action::Confirm(v))),
-            )
-            .push(
-                row![
-                    btn("Назад", Some(Msg::Input(Action::Back)), RAISED, INK),
-                    btn(
-                        "Обновить",
-                        (!form.loading).then_some(Msg::Input(Action::List)),
-                        RAISED,
-                        INK
-                    ),
-                    space().width(Fill),
-                    btn(
-                        "Начать запись",
-                        form.ready().then_some(Msg::Input(Action::Start)),
-                        RX,
-                        DARK
-                    )
-                ]
-                .spacing(8),
-            );
+    if let Some(status) = &form.status {
+        body = body.push(txt(short(status, 96), 14, GOLD));
+    } else if form.ports.is_empty() {
+        body = body.push(txt(
+            "Входы не найдены. Проверьте подключение и обновите список.",
+            14,
+            GOLD,
+        ));
     }
-    container(container(body).width(610).padding(25).style(panel))
-        .center(Fill)
+    body = body
+        .push(
+            checkbox(form.confirmed)
+                .label("Это выделенный вход, он не используется DOM2000")
+                .size(17)
+                .text_size(15)
+                .on_toggle(|v| Msg::Input(Action::Confirm(v))),
+        )
+        .push(
+            row![
+                btn(
+                    "Обновить",
+                    (!form.loading).then_some(Msg::Input(Action::List)),
+                    RAISED,
+                    INK
+                ),
+                space().width(Fill),
+                btn(
+                    "Начать запись",
+                    form.ready().then_some(Msg::Input(Action::Start)),
+                    RX,
+                    DARK
+                )
+            ]
+            .spacing(8),
+        );
+    container(container(body).width(610).padding(24).style(panel))
+        .padding(18)
+        .center_x(Fill)
         .into()
 }

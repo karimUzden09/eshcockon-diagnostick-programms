@@ -29,6 +29,10 @@ impl Emulator {
     }
 
     pub fn exchange(&mut self, data: &[u8]) -> Vec<u8> {
+        self.respond(data, false)
+    }
+
+    pub(crate) fn respond(&mut self, data: &[u8], corrupt_reading: bool) -> Vec<u8> {
         let mut output = Vec::new();
         for &b in data {
             let Some(Ok(frame)) = self.input.push(b) else {
@@ -58,7 +62,7 @@ impl Emulator {
             let bad = self
                 .fault_every
                 .is_some_and(|n| self.tick.is_multiple_of(n));
-            output.extend(Frame::reply(frame.seq, raw).serialize(bad));
+            output.extend(Frame::reply(frame.seq, raw).serialize(bad || corrupt_reading));
             output.extend(Frame::reply(frame.seq, accum).encode());
         }
         output

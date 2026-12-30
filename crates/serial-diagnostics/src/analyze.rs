@@ -1,4 +1,4 @@
-//! Offline inspection. A read boundary is not a frame boundary. Keep separate
+//! Live and offline inspection. A read boundary is not a frame boundary. Keep separate
 //! decoder state for each recorded direction, including the untagged stream.
 use crate::{Chunk, Direction, MAX_BYTES, MAX_CHUNKS, Origin, Session, Settings};
 use eshkakon_collector::diagnostics::{
@@ -16,7 +16,7 @@ pub enum Status {
     Noise,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Record {
     pub direction: Direction,
     pub inferred: bool,
@@ -34,7 +34,7 @@ pub struct Record {
     pub ranges: Vec<Range<usize>>,
 }
 
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Analysis {
     pub source: &'static str,
     pub frames: Vec<Record>,
@@ -108,7 +108,7 @@ impl Analysis {
     }
 
     fn add(&mut self, record: Record) -> Result<(), String> {
-        if self.frames.len() == MAX_CHUNKS {
+        if self.frames.len() >= MAX_CHUNKS {
             return Err(format!(
                 "Больше {MAX_CHUNKS} записей. Откройте меньший фрагмент."
             ));
@@ -283,50 +283,94 @@ impl Pending {
     }
 }
 
+/// Decoder for one session. Pass the same initially empty `Analysis` to each
+/// call. An error is terminal, e.g. if the recording exceeds the archive limits.
+pub struct StreamAnalyzer {
+    origin: Origin,
+    streams: [Pending; 3],
+    chunks: usize,
+    first_us: Option<u64>,
+}
+
+impl StreamAnalyzer {
+    pub fn new(origin: Origin) -> Self {
+        Self {
+            origin,
+            streams: Default::default(),
+            chunks: 0,
+            first_us: None,
+        }
+    }
+
+    fn source(&self) -> &'static str {
+        match self.origin {
+            Origin::Emulator => "Эмулятор ЭЛЕС-320, синтетическое время",
+            Origin::Dom2000 => "Журнал DOM2000, записи после снятия экранирования",
+            Origin::Serial => "Запись последовательного порта",
+            Origin::Raw => "Двоичная запись",
+            Origin::Hex => "Файл HEX",
+        }
+    }
+
+    fn index(direction: Direction) -> usize {
+        match direction {
+            Direction::Tx => 0,
+            Direction::Rx => 1,
+            Direction::Unknown => 2,
+        }
+    }
+
+    /// Bytes not yet assigned to a record, by original direction (before inference).
+    pub fn pending(&self, direction: Direction) -> &[u8] {
+        &self.streams[Self::index(direction)].bytes
+    }
+
+    /// Append completed records only. An unfinished packet may span many reads.
+    pub fn push(&mut self, out: &mut Analysis, c: &Chunk) -> Result<(), String> {
+        if self.chunks == MAX_CHUNKS {
+            return Err("Слишком много фрагментов записи".into());
+        }
+        if out.bytes.saturating_add(c.bytes.len()) > MAX_BYTES {
+            return Err("Запись превышает 16 МиБ".into());
+        }
+        if self.chunks == 0 {
+            self.first_us = c.at_us;
+            out.source = self.source();
+        }
+        let pending = &mut self.streams[Self::index(c.direction)];
+        if self.origin == Origin::Dom2000 {
+            pending.journal(out, c)?;
+        } else {
+            pending.wire(out, c)?;
+        }
+        self.chunks += 1;
+        out.bytes += c.bytes.len();
+        out.duration_us = self.first_us.and_then(|t| c.at_us?.checked_sub(t));
+        Ok(())
+    }
+
+    /// Flush trailing noise and truncated packets and restore start-offset order
+    /// if packets from different directions completed out of sequence.
+    pub fn finish(mut self, out: &mut Analysis) -> Result<(), String> {
+        out.source = self.source();
+        for direction in [Direction::Tx, Direction::Rx, Direction::Unknown] {
+            self.streams[Self::index(direction)].close(out, direction)?;
+        }
+        out.frames.sort_unstable_by_key(|r| r.offset);
+        Ok(())
+    }
+}
+
 pub fn analyze(session: &Session) -> Result<Analysis, String> {
     if session.chunks.len() > MAX_CHUNKS {
         return Err("Слишком много фрагментов записи".into());
     }
-    let source = match session.settings.origin {
-        Origin::Emulator => "Эмулятор ЭЛЕС-320, синтетическое время",
-        Origin::Dom2000 => "Журнал DOM2000, записи после снятия экранирования",
-        Origin::Serial => "Запись последовательного порта",
-        Origin::Raw => "Двоичная запись",
-        Origin::Hex => "Файл HEX",
-    };
-    let duration_us = session
-        .chunks
-        .first()
-        .zip(session.chunks.last())
-        .and_then(|(first, last)| last.at_us?.checked_sub(first.at_us?));
-    let mut out = Analysis {
-        source,
-        duration_us,
-        ..Analysis::default()
-    };
-    let mut streams =
-        [Direction::Tx, Direction::Rx, Direction::Unknown].map(|d| (d, Pending::default()));
+    let mut analyzer = StreamAnalyzer::new(session.settings.origin);
+    let mut out = Analysis::default();
     for c in &session.chunks {
-        if c.bytes.len() > MAX_BYTES - out.bytes {
-            return Err("Запись превышает 16 МиБ".into());
-        }
-        let i = match c.direction {
-            Direction::Tx => 0,
-            Direction::Rx => 1,
-            Direction::Unknown => 2,
-        };
-        let pending = &mut streams[i].1;
-        if session.settings.origin == Origin::Dom2000 {
-            pending.journal(&mut out, c)?;
-        } else {
-            pending.wire(&mut out, c)?;
-        }
-        out.bytes += c.bytes.len();
+        analyzer.push(&mut out, c)?;
     }
-    for (direction, mut pending) in streams {
-        pending.close(&mut out, direction)?;
-    }
-    out.frames.sort_unstable_by_key(|r| r.offset);
+    analyzer.finish(&mut out)?;
     Ok(out)
 }
 
@@ -419,14 +463,25 @@ mod tests {
 
     #[test]
     fn split_escape_across_interleaved_read_directions() {
-        let a = from_chunks(vec![
-            Chunk {
-                at_us: Some(11),
-                ..chunk(Rx, &ESCAPED[..7])
-            },
-            chunk(Tx, &POLL),
-            chunk(Rx, &ESCAPED[7..]),
-        ]);
+        let mut live = StreamAnalyzer::new(Origin::Serial);
+        let mut a = Analysis::default();
+        let first = Chunk {
+            at_us: Some(11),
+            ..chunk(Rx, &ESCAPED[..7])
+        };
+        live.push(&mut a, &first).unwrap();
+        assert_eq!(live.pending(Rx), &ESCAPED[..7]);
+        assert_eq!(a.duration_us, Some(0));
+        assert_eq!(a.bytes, 7);
+        assert!(a.frames.is_empty());
+        live.push(&mut a, &chunk(Tx, &POLL)).unwrap();
+        assert_eq!(a.frames.len(), 1);
+        assert_eq!(a.frames[0].direction, Tx);
+        assert_eq!(live.pending(Rx), &ESCAPED[..7]);
+        live.push(&mut a, &chunk(Rx, &ESCAPED[7..])).unwrap();
+        assert!(live.pending(Rx).is_empty());
+        assert_eq!(a.frames[1].direction, Rx);
+        live.finish(&mut a).unwrap();
         assert_eq!((a.valid, a.tx, a.rx), (2, 1, 1));
         assert_eq!(a.frames[0].at_us, Some(11));
         assert_eq!(a.frames[0].bytes, ESCAPED);
@@ -436,6 +491,62 @@ mod tests {
         assert_eq!(a.duration_us, None);
         assert!(a.summary().contains("Направление из записи: TX 1, RX 1"));
         assert_eq!(a.quality(), "Оба направления");
+    }
+
+    #[test]
+    fn one_byte_reads_match_whole_demo_and_faults_without_replaying() {
+        for profile in ['A', 'B'] {
+            let session = demo(profile, 12, Some(4)).unwrap();
+            let mut live = StreamAnalyzer::new(session.settings.origin);
+            let mut a = Analysis::default();
+            for c in &session.chunks {
+                for byte in c.bytes.chunks(1) {
+                    let part = Chunk {
+                        at_us: c.at_us,
+                        ..chunk(c.direction, byte)
+                    };
+                    live.push(&mut a, &part).unwrap();
+                }
+                assert_eq!(a.duration_us, c.at_us);
+                assert_eq!(a.partial, 0);
+            }
+            assert_eq!((a.tx, a.rx, a.crc), (12, 21, 3));
+            let whole = analyze(&session).unwrap();
+            assert_eq!(a, whole);
+            live.finish(&mut a).unwrap();
+            assert_eq!(a, whole);
+        }
+    }
+
+    #[test]
+    fn truncation_needs_a_new_start_or_end_of_stream() {
+        let mut live = StreamAnalyzer::new(Origin::Serial);
+        let mut a = Analysis::default();
+        live.push(&mut a, &chunk(Unknown, &[0xaa, 0x55])).unwrap();
+        assert_eq!(a.partial, 0);
+        live.push(&mut a, &chunk(Unknown, &[0xaa, 2])).unwrap();
+        assert_eq!(a.partial, 1);
+        assert_eq!(live.pending(Unknown), &[0xaa, 2]);
+        live.finish(&mut a).unwrap();
+        assert_eq!(a.partial, 2);
+        assert_eq!(a.frames[1].offset, 2);
+    }
+
+    #[test]
+    fn live_limits_are_checked_before_accepting_a_read() {
+        let mut live = StreamAnalyzer::new(Origin::Serial);
+        let mut a = Analysis::default();
+        live.chunks = MAX_CHUNKS - 1;
+        live.push(&mut a, &chunk(Rx, &POLL)).unwrap();
+        assert!(live.push(&mut a, &chunk(Rx, &POLL)).is_err());
+        assert_eq!(a.bytes, POLL.len());
+
+        let mut live = StreamAnalyzer::new(Origin::Serial);
+        a.bytes = MAX_BYTES - 1;
+        live.push(&mut a, &chunk(Unknown, &[0xaa])).unwrap();
+        assert!(live.push(&mut a, &chunk(Unknown, &[0x55])).is_err());
+        assert_eq!(a.bytes, MAX_BYTES);
+        assert_eq!(live.pending(Unknown), &[0xaa]);
     }
 
     #[test]

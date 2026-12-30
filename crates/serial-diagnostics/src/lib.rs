@@ -1,11 +1,15 @@
-//! Portable offline recordings shared by the reader and the desktop inspector.
+//! Live analysis and portable recordings shared by the reader and the desktop inspector.
 use serde::{Deserialize, Serialize};
 
 mod analyze;
 mod archive;
+mod live;
+mod readings;
 
-pub use analyze::{Analysis, Record, Status, analyze, demo};
+pub use analyze::{Analysis, Record, Status, StreamAnalyzer, analyze, demo};
 pub use archive::{load, save};
+pub use live::LiveDemo;
+pub use readings::{Explanation, Field, explain};
 
 pub const MAX_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_CHUNKS: usize = 100_000;

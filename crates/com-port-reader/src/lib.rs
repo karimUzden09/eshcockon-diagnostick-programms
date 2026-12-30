@@ -26,6 +26,36 @@ pub fn list_ports() -> Result<Vec<PathBuf>, String> {
 /// Opening a physical port sets DTR and RTS. This never writes payloads.
 /// Run off the UI thread. A stop request keeps all completed reads.
 pub fn record(port: &Path, seconds: u64, cancel: &AtomicBool) -> Result<Session, String> {
+    record_with_preview(port, seconds, cancel, |_| {})?.complete()
+}
+
+#[derive(Debug)]
+pub struct Capture {
+    pub session: Session,
+    /// A read failed after some data arrived. A deliberate stop is not a failure.
+    pub interrupted: Option<String>,
+}
+
+impl Capture {
+    /// The CLI and the non-preview API only accept successful recordings.
+    fn complete(self) -> Result<Session, String> {
+        match self.interrupted {
+            Some(reason) => Err(reason),
+            None => Ok(self.session),
+        }
+    }
+}
+
+/// Like [`record`], with a synchronous callback for each completed read, in order.
+/// The callback runs on the reader thread and should return without waiting for
+/// the UI. The returned session retains every chunk regardless of UI progress.
+/// Check [`Capture::interrupted`] before presenting the recording as complete.
+pub fn record_with_preview(
+    port: &Path,
+    seconds: u64,
+    cancel: &AtomicBool,
+    preview: impl FnMut(&Chunk),
+) -> Result<Capture, String> {
     if !(1..=3600).contains(&seconds) {
         return Err("Длительность записи должна быть от 1 до 3600 секунд.".into());
     }
@@ -37,7 +67,7 @@ pub fn record(port: &Path, seconds: u64, cancel: &AtomicBool) -> Result<Session,
     }
     let line = Line::default();
     let input = open_port(port, &line).map_err(|e| format!("{} — {e}", port.display()))?;
-    timed_capture(input, port, &line, seconds, cancel).map_err(|e| e.to_string())
+    timed_capture(input, port, &line, seconds, cancel, preview).map_err(|e| e.to_string())
 }
 
 #[derive(Debug, clap::Args, PartialEq, Eq)]
@@ -263,7 +293,8 @@ fn timed_capture(
     args: &Line,
     seconds: u64,
     cancel: &AtomicBool,
-) -> io::Result<Session> {
+    mut preview: impl FnMut(&Chunk),
+) -> io::Result<Capture> {
     let mut settings = diag::Settings::new(Origin::Serial);
     settings.port = Some(path.display().to_string());
     settings.baud = Some(args.rate);
@@ -292,7 +323,7 @@ fn timed_capture(
         .duration_since(UNIX_EPOCH)
         .ok()
         .map(|d| d.as_millis() as u64);
-    read_chunks(
+    let result = read_chunks(
         port,
         Some(Duration::from_secs(seconds)),
         cancel,
@@ -303,24 +334,36 @@ fn timed_capture(
                     "Превышен лимит архива. Уменьшите --duration.",
                 ));
             }
-            session.chunks.push(Chunk {
+            let chunk = Chunk {
                 direction: Direction::Unknown,
                 at_us: Some(elapsed.as_micros() as u64),
                 bytes: bytes.to_vec(),
-            });
+            };
+            preview(&chunk);
+            session.chunks.push(chunk);
             Ok(())
         },
-    )?;
+    );
     if session.chunks.is_empty() {
+        result?;
         return Err(io::Error::other("Нет принятых байтов. Архив не создан."));
     }
-    if cancel.load(Ordering::Relaxed) {
+    let interrupted = result.err().map(|error| error.to_string());
+    if let Some(reason) = &interrupted {
+        session
+            .settings
+            .notes
+            .push(format!("Запись прервана. Сеанс неполный. {reason}"));
+    } else if cancel.load(Ordering::Relaxed) {
         session
             .settings
             .notes
             .push("Запись остановлена пользователем.".into());
     }
-    Ok(session)
+    Ok(Capture {
+        session,
+        interrupted,
+    })
 }
 
 #[cfg(test)]
@@ -346,6 +389,60 @@ mod tests {
     }
 
     #[test]
+    fn preview_recovers_a_partial_recording_but_strict_capture_rejects_it() {
+        let cancel = AtomicBool::new(false);
+        let capture = |bytes: &[u8]| {
+            timed_capture(
+                bytes,
+                Path::new("mock"),
+                &Line::default(),
+                60,
+                &cancel,
+                |_| {},
+            )
+        };
+        let error = capture(&[]).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+        let bytes = [0xaa, 0x12, 0, 0x55];
+        let partial = capture(&bytes).unwrap();
+        assert_eq!(partial.session.chunks[0].bytes, bytes);
+        let reason = partial.interrupted.as_deref().unwrap();
+        assert_eq!(reason, error.to_string());
+        let note = partial.session.settings.notes.last().unwrap();
+        assert!(note.contains("Сеанс неполный") && note.contains(reason));
+        assert_eq!(partial.complete().unwrap_err(), error.to_string());
+    }
+
+    #[test]
+    fn preview_observes_each_read_before_the_next_and_matches_the_archive() {
+        let cancel = AtomicBool::new(false);
+        let mut seen = Vec::new();
+        let input = [0xaa, 0, 0x55].as_slice().chain([1, 0xff].as_slice());
+        let session = timed_capture(
+            input,
+            Path::new("mock"),
+            &Line::default(),
+            60,
+            &cancel,
+            |chunk| {
+                seen.push(chunk.clone());
+                if seen.len() == 2 {
+                    // A third read would return EOF and fail the recording.
+                    cancel.store(true, Ordering::Relaxed);
+                }
+            },
+        )
+        .unwrap()
+        .complete()
+        .unwrap();
+        assert_eq!(seen, session.chunks);
+        assert_eq!(seen[0].bytes, [0xaa, 0, 0x55]);
+        assert_eq!(seen[1].bytes, [1, 0xff]);
+        assert!(seen[0].at_us.unwrap() <= seen[1].at_us.unwrap());
+        assert!(seen.iter().all(|c| c.direction == Direction::Unknown));
+    }
+
+    #[test]
     fn cancellation_keeps_completed_read_and_does_not_read_again() {
         struct One<'a>(&'a AtomicBool);
         impl Read for One<'_> {
@@ -362,7 +459,10 @@ mod tests {
             &Line::default(),
             3600,
             &cancel,
+            |_| {},
         )
+        .unwrap()
+        .complete()
         .unwrap();
         assert_eq!(session.settings.format.as_deref(), Some("8N2"));
         assert_eq!(session.settings.baud, Some(28_800));
@@ -383,6 +483,7 @@ mod tests {
             &Line::default(),
             60,
             &cancel,
+            |_| {},
         )
         .unwrap_err();
         assert!(err.to_string().contains("Нет принятых байтов"));
