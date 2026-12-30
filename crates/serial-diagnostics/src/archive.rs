@@ -3,7 +3,9 @@ mod import;
 #[cfg(test)]
 mod tests;
 
-use crate::{Chunk, Direction, LogFile, MAX_BYTES, MAX_CHUNKS, Origin, Session, Settings};
+use crate::{
+    Chunk, Direction, LogFile, MAX_BYTES, MAX_CHUNKS, MAX_JOURNALS, Origin, Session, Settings,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
@@ -18,7 +20,8 @@ const KIND: &str = "eshkakon.serial-diagnostics";
 const MAX_TEXT: usize = 256 * 1024;
 const MAX_LOGS: usize = 512;
 const MAX_EVENTS: usize = 12 * 1024 * 1024;
-const MAX_ZIP: usize = 48 * 1024 * 1024;
+const MAX_ZIP: usize = MAX_JOURNALS / 2;
+const MIB: usize = 1024 * 1024;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -66,9 +69,14 @@ fn open(path: &Path) -> Fallible<Session> {
         return import::monthly(files);
     }
     let mut bytes = Vec::new();
-    file.take(MAX_BYTES as u64 + 1).read_to_end(&mut bytes)?;
-    if bytes.len() > MAX_BYTES {
-        return Err("Исходный файл больше 16 МиБ.".into());
+    let limit = if ext == "txt" {
+        MAX_JOURNALS
+    } else {
+        MAX_BYTES
+    };
+    file.take(limit as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > limit {
+        return Err(format!("Исходный файл больше {} МиБ.", limit / MIB).into());
     }
     match ext.as_str() {
         "raw" | "bin" => {
@@ -110,7 +118,7 @@ fn validate(session: &Session) -> Fallible<()> {
         }
     }
     let mut logs = HashSet::new();
-    budget = MAX_BYTES;
+    budget = MAX_JOURNALS;
     for log in &session.logs {
         if !log.name.ends_with(".txt")
             || !safe_name(&format!("logs/{}", log.name))
@@ -118,7 +126,11 @@ fn validate(session: &Session) -> Fallible<()> {
             || !logs.insert(log.name.to_lowercase())
             || log.bytes.len() > budget
         {
-            return Err("Проверьте имена журналов и их общий размер (до 16 МиБ).".into());
+            return Err(format!(
+                "Проверьте имена журналов и их общий размер (до {} МиБ).",
+                MAX_JOURNALS / MIB
+            )
+            .into());
         }
         budget -= log.bytes.len();
     }
@@ -216,7 +228,7 @@ fn read_zip(mut file: File) -> Fallible<Files> {
     let mut end = [0; 22];
     let len = file.metadata()?.len();
     if len > MAX_ZIP as u64 || len < end.len() as u64 {
-        return Err("Повреждённый ZIP или размер больше 48 МиБ.".into());
+        return Err(format!("Повреждённый ZIP или размер больше {} МиБ.", MAX_ZIP / MIB).into());
     }
     file.seek(SeekFrom::End(-22))?;
     file.read_exact(&mut end)?;
@@ -234,7 +246,7 @@ fn read_zip(mut file: File) -> Fallible<Files> {
     }
     let mut files = Files::new();
     let mut names = HashSet::new();
-    let mut budget = MAX_BYTES;
+    let mut budget = MAX_JOURNALS;
     for i in 0..count {
         let entry = zip.by_index(i)?;
         let name = entry.name().to_owned();
@@ -249,7 +261,12 @@ fn read_zip(mut file: File) -> Fallible<Files> {
                 let available = budget;
                 budget = budget
                     .checked_sub(usize::try_from(entry.size())?)
-                    .ok_or("Общий размер журналов больше 16 МиБ.")?;
+                    .ok_or_else(|| {
+                        format!(
+                            "Общий размер журналов больше {} МиБ. Откройте месячные TXT по одному.",
+                            MAX_JOURNALS / MIB
+                        )
+                    })?;
                 available
             }
             _ => return Err("Неизвестный файл внутри ZIP.".into()),

@@ -1,7 +1,7 @@
 //! Adapters only. Keep the decoded DOM log representation distinct from wire bytes.
 use super::{
-    Chunk, Direction, Fallible, Files, LogFile, MAX_CHUNKS, Origin, Session, Settings, take,
-    validate,
+    Chunk, Direction, Fallible, Files, LogFile, MAX_BYTES, MAX_CHUNKS, Origin, Session, Settings,
+    take, validate,
 };
 use chrono::NaiveDateTime;
 
@@ -140,6 +140,8 @@ pub(super) fn dom(logs: Vec<LogFile>) -> Fallible<Session> {
     let mut last = 0;
     let mut timed = session.logs.len() == 1;
     let mut malformed = 0;
+    let mut room = MAX_BYTES;
+    let mut omitted = 0;
     for log in &session.logs {
         let before = session.chunks.len();
         for raw in log.bytes.split(|b| *b == b'\n') {
@@ -182,9 +184,12 @@ pub(super) fn dom(logs: Vec<LogFile>) -> Fallible<Session> {
                 malformed += 1;
                 continue;
             }
-            if session.chunks.len() >= MAX_CHUNKS {
-                return Err("Больше 100 000 пакетов DOM2000.".into());
+            // A long journal must still open for its counters and messages.
+            if session.chunks.len() >= MAX_CHUNKS || packet.len() > room {
+                omitted += 1;
+                continue;
             }
+            room -= packet.len();
             let at_us = stamp.and_then(|t| {
                 let since = t.signed_duration_since(*start.get_or_insert(t));
                 u64::try_from(since.num_microseconds()?).ok()
@@ -217,6 +222,12 @@ pub(super) fn dom(logs: Vec<LogFile>) -> Fallible<Session> {
     }
     if malformed != 0 {
         notes.push(format!("Не разобрано строк отладки: {malformed}."));
+    }
+    if omitted != 0 {
+        notes.push(format!(
+            "Показано первых пакетов: {}. Пропущено из-за ограничения: {omitted}.",
+            session.chunks.len()
+        ));
     }
     if session.chunks.is_empty() {
         notes.push("Строк отладки связи с байтами не найдено.".into());

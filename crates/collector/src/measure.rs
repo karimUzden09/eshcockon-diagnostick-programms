@@ -126,6 +126,11 @@ const PROFILES: [Profile; 2] = [
     },
 ];
 
+/// Cubic metres per count of the accumulated block, R1..R4.
+pub fn counter_scale(source: Source) -> [f64; 4] {
+    PROFILES[source.index()].k1r.map(|k| k / (K2R * 3600.))
+}
+
 /// Payload offsets are zero-based. Delphi stores the first byte as md0[1].
 /// Restrict this reader to the two expected response shapes. In particular,
 /// do not interpret a short acknowledgement as fresh measurements.

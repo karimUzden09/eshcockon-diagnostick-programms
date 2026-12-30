@@ -1,6 +1,7 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 mod chart;
+mod counters;
 mod input;
 mod live;
 mod view;
@@ -112,6 +113,7 @@ enum Msg {
     Clear,
     Copy,
     Info,
+    Counters(counters::Action),
     Dismiss,
 }
 
@@ -127,6 +129,7 @@ struct App {
     matches: Vec<usize>,
     selected: usize,
     field: usize,
+    sheet: Option<counters::Sheet>,
     info: bool,
     busy: Option<&'static str>,
     notice: Option<Result<String, String>>,
@@ -146,6 +149,7 @@ impl Default for App {
             matches: vec![],
             selected: 0,
             field: 0,
+            sheet: None,
             info: false,
             busy: None,
             notice: None,
@@ -284,9 +288,10 @@ impl App {
     fn show_recording(&mut self, data: Arc<Data>) {
         self.mode = Mode::Analyze;
         self.input = None;
+        self.sheet = counters::Sheet::initial(&data);
         self.data = Some(data);
         self.reset_view();
-        self.info = self.matches.is_empty();
+        self.info = self.matches.is_empty() && self.sheet.is_none();
     }
 
     fn update(&mut self, msg: Msg) -> Task<Msg> {
@@ -348,7 +353,11 @@ impl App {
                 match mode {
                     Mode::Capture => return input::Form::handle(self, input::Action::List),
                     Mode::Demo if self.matches.is_empty() => self.play(live::Action::Tick),
-                    Mode::Analyze if self.data.is_some() && self.matches.is_empty() => {
+                    Mode::Analyze
+                        if self.data.is_some()
+                            && self.matches.is_empty()
+                            && self.sheet.is_none() =>
+                    {
                         self.info = true
                     }
                     _ => {}
@@ -450,6 +459,8 @@ impl App {
                     self.info = false;
                 }
             }
+            Msg::Counters(action) => self.show_counters(action),
+            Msg::Move(delta) if self.mode == Mode::Analyze && self.move_counters(delta) => {}
             Msg::Move(delta) => {
                 self.pin();
                 self.field = 0;

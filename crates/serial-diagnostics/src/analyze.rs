@@ -1,6 +1,6 @@
 //! Live and offline inspection. A read boundary is not a frame boundary. Keep separate
 //! decoder state for each recorded direction, including the untagged stream.
-use crate::{Chunk, Direction, MAX_BYTES, MAX_CHUNKS, Origin, Session, Settings};
+use crate::{Chunk, Direction, MAX_BYTES, MAX_CHUNKS, Origin, Series, Session, Settings, counters};
 use eshkakon_collector::diagnostics::{
     Fault, HOST, Packet, START, STATION, Stream, emulated_rounds, journal_packet,
 };
@@ -34,7 +34,7 @@ pub struct Record {
     pub ranges: Vec<Range<usize>>,
 }
 
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq)]
 pub struct Analysis {
     pub source: &'static str,
     pub frames: Vec<Record>,
@@ -51,6 +51,8 @@ pub struct Analysis {
     /// Number of *bytes* outside frames, not number of noise fragments.
     pub noise: usize,
     pub duration_us: Option<u64>,
+    /// Counter rows of DOM2000 journals. They are text, not packets.
+    pub counters: Vec<Series>,
 }
 
 impl Analysis {
@@ -60,6 +62,7 @@ impl Analysis {
 
     pub fn quality(&self) -> &'static str {
         match () {
+            _ if self.bytes == 0 && !self.counters.is_empty() => "Есть показания счётчиков",
             _ if self.bytes == 0 => "Нет данных обмена",
             _ if self.valid == 0 => "Нет кадров с верной CRC",
             _ if self.mismatches > 0 => "Конфликт направлений",
@@ -84,7 +87,7 @@ impl Analysis {
                 .filter(|r| r.status == Status::Valid && r.direction == direction && !r.inferred)
                 .count()
         };
-        format!(
+        let mut text = format!(
             "{}\nИсточник: {}\nИнтервал между первым и последним чтением: {duration}\n\
              Байт: {}\nКадров с верной CRC: {}\nTX: {}\nRX: {}\n\
              Направление из записи: TX {}, RX {}\nНаправление по адресам: {}\n\
@@ -104,7 +107,12 @@ impl Analysis {
             self.partial,
             self.escape,
             self.noise
-        )
+        );
+        for series in &self.counters {
+            text.push('\n');
+            text.push_str(&series.summary());
+        }
+        text
     }
 
     fn add(&mut self, record: Record) -> Result<(), String> {
@@ -371,6 +379,7 @@ pub fn analyze(session: &Session) -> Result<Analysis, String> {
         analyzer.push(&mut out, c)?;
     }
     analyzer.finish(&mut out)?;
+    out.counters = counters::collect(session);
     Ok(out)
 }
 

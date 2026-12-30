@@ -3,16 +3,25 @@ use serde::{Deserialize, Serialize};
 
 mod analyze;
 mod archive;
+mod counters;
 mod live;
 mod readings;
 
 pub use analyze::{Analysis, Record, Status, StreamAnalyzer, analyze, demo};
 pub use archive::{load, save};
+pub use counters::{Hour, Series, Unit, amount};
 pub use live::LiveDemo;
 pub use readings::{Explanation, Field, explain};
 
 pub const MAX_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_CHUNKS: usize = 100_000;
+/// With counter rows enabled, one month of a DOM2000 journal takes up to 35 MiB.
+/// Keep the 32-bit build within its address space.
+pub const MAX_JOURNALS: usize = if cfg!(target_pointer_width = "64") {
+    512 * 1024 * 1024
+} else {
+    96 * 1024 * 1024
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]

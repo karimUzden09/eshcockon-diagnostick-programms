@@ -14,15 +14,16 @@ pub const TX: Color = color!(0x77baff);
 pub const RX: Color = color!(0x52e0c3);
 pub const BAD: Color = color!(0xff8a82);
 pub const SELECT: Color = color!(0x1d3b54);
-const PANEL: Color = color!(0x121e2d);
-const RAISED: Color = color!(0x1a2a3e);
-const DIM: Color = color!(0x152436);
+pub const PANEL: Color = color!(0x121e2d);
+pub const RAISED: Color = color!(0x1a2a3e);
+pub const DIM: Color = color!(0x152436);
 const DARK: Color = color!(0x072721);
-const GOLD: Color = color!(0xffc767);
-const ROW: f32 = 34.;
+pub const GOLD: Color = color!(0xffc767);
+pub const ROW: f32 = 34.;
+pub const TABS: f32 = 38.;
 const LIVE_ROW: f32 = 69.;
 
-type Item<'a> = Element<'a, Msg>;
+pub type Item<'a> = Element<'a, Msg>;
 
 #[cfg(target_os = "windows")]
 const FONT: Font = Font::with_name("Segoe UI");
@@ -31,20 +32,20 @@ const FONT: Font = Font::with_name("Helvetica Neue");
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
 const FONT: Font = Font::DEFAULT;
 
-fn txt<'a>(s: impl Into<String>, size: u32, ink: Color) -> widget::Text<'a> {
+pub fn txt<'a>(s: impl Into<String>, size: u32, ink: Color) -> widget::Text<'a> {
     text(s.into())
         .font(FONT)
         .size(size)
         .color(ink)
         .shaping(text::Shaping::Advanced)
 }
-fn bold<'a>(s: impl Into<String>, size: u32, ink: Color) -> widget::Text<'a> {
+pub fn bold<'a>(s: impl Into<String>, size: u32, ink: Color) -> widget::Text<'a> {
     txt(s, size, ink).font(Font {
         weight: Weight::Bold,
         ..FONT
     })
 }
-fn mono<'a>(s: impl Into<String>, size: u32, ink: Color) -> widget::Text<'a> {
+pub fn mono<'a>(s: impl Into<String>, size: u32, ink: Color) -> widget::Text<'a> {
     txt(s, size, ink).font(Font::MONOSPACE)
 }
 fn surface(bg: Color, line: Color, radius: f32) -> container::Style {
@@ -58,11 +59,11 @@ fn surface(bg: Color, line: Color, radius: f32) -> container::Style {
         ..Default::default()
     }
 }
-fn panel(_: &Theme) -> container::Style {
+pub fn panel(_: &Theme) -> container::Style {
     surface(PANEL, EDGE, 10.)
 }
 
-fn short(value: &str, limit: usize) -> String {
+pub fn short(value: &str, limit: usize) -> String {
     let mut chars = value.chars().map(|c| if c.is_control() { ' ' } else { c });
     let mut result = chars.by_ref().take(limit).collect::<String>();
     if chars.next().is_some() {
@@ -71,14 +72,14 @@ fn short(value: &str, limit: usize) -> String {
     result
 }
 
-fn chip<'a>(s: &str, tint: Color) -> Item<'a> {
+pub fn chip<'a>(s: &str, tint: Color) -> Item<'a> {
     container(bold(s, 12, tint))
         .padding([4, 8])
         .style(move |_| surface(Color { a: 0.11, ..tint }, Color::TRANSPARENT, 5.))
         .into()
 }
 
-fn btn<'a>(s: &str, action: Option<Msg>, bg: Color, ink: Color) -> Item<'a> {
+pub fn btn<'a>(s: &str, action: Option<Msg>, bg: Color, ink: Color) -> Item<'a> {
     let ink = if action.is_some() { ink } else { MUTED };
     let bg = if action.is_some() { bg } else { DIM };
     button(bold(s, 13, ink))
@@ -102,7 +103,7 @@ fn btn<'a>(s: &str, action: Option<Msg>, bg: Color, ink: Color) -> Item<'a> {
         })
         .into()
 }
-fn line<'a>() -> Item<'a> {
+pub fn line<'a>() -> Item<'a> {
     container(space())
         .width(Fill)
         .height(1)
@@ -140,13 +141,13 @@ fn origin(o: Origin) -> &'static str {
 }
 
 impl App {
-    fn compact(&self) -> bool {
+    pub(super) fn compact(&self) -> bool {
         self.size.width < 1020.
     }
-    fn small(&self) -> bool {
+    pub(super) fn small(&self) -> bool {
         self.size.height < 640.
     }
-    fn rows(&self) -> usize {
+    pub(super) fn rows(&self) -> usize {
         let row_height = if self.mode == Mode::Analyze {
             ROW
         } else {
@@ -158,7 +159,15 @@ impl App {
             (_, true) => 269.,
             (_, false) => 336.,
         };
-        ((self.size.height - reserved) / row_height).floor().max(2.) as usize
+        let tabs = match &self.data {
+            Some(d) if self.mode == Mode::Analyze && !d.analysis.counters.is_empty() => {
+                TABS + if self.small() { 8. } else { 14. }
+            }
+            _ => 0.,
+        };
+        ((self.size.height - reserved - tabs) / row_height)
+            .floor()
+            .max(2.) as usize
     }
     fn top(&self) -> Item<'_> {
         let ready = self.busy.is_none() && !self.capturing();
@@ -368,6 +377,8 @@ impl App {
         let s = &data.session.settings;
         let status = if a.errors() + a.mismatches > 0 {
             BAD
+        } else if a.bytes == 0 && !a.counters.is_empty() {
+            RX
         } else if a.tx == 0 || a.rx == 0 || a.noise > 0 || a.inferred > 0 {
             GOLD
         } else {
@@ -962,11 +973,18 @@ impl App {
             } else {
                 self.live_bar(data)
             };
-            body = body.push(overview).push(
-                row![self.table(data), self.inspect(data)]
+            body = body.push(overview);
+            let analyze = self.mode == Mode::Analyze;
+            if let Some(tabs) = analyze.then(|| self.tabs(data)).flatten() {
+                body = body.push(tabs);
+            }
+            body = body.push(match self.sheet.filter(|_| analyze) {
+                Some(sheet) => self.counters(&data.analysis.counters[sheet.series], sheet.row),
+                None => row![self.table(data), self.inspect(data)]
                     .spacing(gutter)
-                    .height(Fill),
-            );
+                    .height(Fill)
+                    .into(),
+            });
         } else {
             body = body.push(
                 container(

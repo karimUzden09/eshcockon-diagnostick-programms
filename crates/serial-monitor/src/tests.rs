@@ -310,3 +310,64 @@ fn interrupted_session_stays_available_for_export_with_warning() {
     send(&mut app, Msg::Export);
     assert!(app.busy.is_some());
 }
+
+#[test]
+fn journal_with_counters_only_opens_on_hourly_volumes() {
+    use counters::Action::*;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Март_2025.txt");
+    let mut text = String::new();
+    for i in 0..30 * 12 {
+        let at = format!(
+            "{}.03.2025 {}:{:02}:10",
+            1 + i / 288,
+            i / 12 % 24,
+            i % 12 * 5
+        );
+        for (j, name) in ["22 задв", "21 задв", "Расх. пром", "D800"]
+            .iter()
+            .enumerate()
+        {
+            if j == 0 {
+                text.push_str(&format!("{at}  (Эшкакон) ОТЛАДКА РАСХОДА!\r\n"));
+            }
+            let value = 3_000_000 + i * [132, 134, 6, 0][j];
+            text.push_str(&format!("{at}  (Эшкакон) {} {name} = {value}\r\n", j + 1));
+        }
+    }
+    std::fs::write(&path, text).unwrap();
+    let mut app = App::default();
+    send(&mut app, Msg::Loaded(Ok(Some(Data::read(path).unwrap()))));
+    assert!(app.sheet.is_some() && !app.info);
+    let data = app.current().unwrap().clone();
+    assert_eq!(data.analysis.quality(), "Есть показания счётчиков");
+    let hours = &data.analysis.counters[0].hours;
+    assert_eq!(hours.len(), 29);
+    assert_eq!(hours[1].volumes[0], Some(1584.));
+    send(&mut app, Msg::Move(1));
+    render(&app, "counters");
+    send(&mut app, Msg::Move(999));
+    assert_eq!(app.sheet.unwrap().row, 28);
+    send(&mut app, Msg::Counters(Row(999)));
+    assert_eq!(app.sheet.unwrap().row, 28);
+    send(&mut app, Msg::Resize(MIN));
+    render(&app, "counters-compact");
+    send(&mut app, Msg::Counters(Packets));
+    assert!(app.sheet.is_none());
+    render(&app, "counters-packets");
+    send(&mut app, Msg::Counters(Series(9)));
+    assert!(app.sheet.is_none());
+    send(&mut app, Msg::Counters(Series(0)));
+    assert_eq!(app.sheet.unwrap().row, 0);
+    // Counters survive the archive, because the original text is stored in it.
+    let zip = dir.path().join("session.zip");
+    serial_diagnostics::save(&zip, &data.session, &data.analysis.summary()).unwrap();
+    let again = Data::read(zip).unwrap();
+    assert_eq!(again.analysis, data.analysis);
+    // A recording without counters returns to packets.
+    let demo = serial_diagnostics::demo('A', 1, None).unwrap();
+    let demo = Data::from_session("Демо".into(), demo).unwrap();
+    send(&mut app, Msg::Loaded(Ok(Some(demo))));
+    assert!(app.sheet.is_none());
+    assert_eq!(app.matches.len(), 3);
+}
