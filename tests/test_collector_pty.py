@@ -235,7 +235,7 @@ class CollectorPTY(unittest.TestCase):
         d3, d5, v3, v4 = db.execute(
             "SELECT d3,d5,v3,v4 FROM samples JOIN counters USING(seq,profile)").fetchone()
         self.assertAlmostEqual(d3, 102 * 13 * 2500 / (150 * 20 * 65535) - 13 / 5 + 1148.02)
-        self.assertAlmostEqual(d5, 104 * 50 * 2500 / (95 * 16 * 65535) - 50 / 4 - 50)
+        self.assertAlmostEqual(d5, 104 * 50 * 2500 / (95 * 20 * 65535) - 50 / 5 - 50)
         self.assertEqual((v3, v4), (0, 3_500_000))
 
     def test_missing_port_reconnects_and_rejects_mismatched_profile(self):
