@@ -45,16 +45,30 @@ enum Input {
 
 use Input::{FourTwenty, ZeroFive, ZeroTwenty};
 
+/// The two installed programs convert a 4–20 mA input differently. Whole raw
+/// counts are recovered from the values saved by each of them only with its
+/// own form. Never share one conversion between the profiles.
+#[derive(Clone, Copy)]
+enum LiveZero {
+    /// A: 16 mA span, zero at k1 / 4.
+    Quarter,
+    /// B: 20 mA span, zero at k1 / 5.
+    Fifth,
+}
+
 #[derive(Clone, Copy)]
 struct Scale(Input, f32, f32);
 
 impl Scale {
-    fn value(self, raw: u16, shift: f64) -> f64 {
+    fn value(self, raw: u16, live_zero: LiveZero, shift: f64) -> f64 {
         let Self(mode, k1, k2) = self;
         let (k1, k2) = (f64::from(k1), f64::from(k2));
         let (span, baseline) = match mode {
             ZeroFive => (5., 0.),
-            FourTwenty => (16., k1 / 4.),
+            FourTwenty => match live_zero {
+                LiveZero::Quarter => (16., k1 / 4.),
+                LiveZero::Fifth => (20., k1 / 5.),
+            },
             ZeroTwenty => (20., 0.),
         };
         let scaled = f64::from(raw) * k1 / (k2 * span) * 2500. / 65535.;
@@ -64,14 +78,16 @@ impl Scale {
 
 // Unit7:15,241–249 and Unit55:111–121. Both use D3 +1148.02 and D5 −50.
 // This makes A·D3 at zero 1137.27 and A·D5 at zero −87.5, consistent with
-// A's saved fields. A labels D5 as a section, not air temperature. B·D3
-// cannot exceed 1158.312 with this PRI, unlike the 1211.97 screenshot.
+// A's saved fields. A labels D5 as a section, not air temperature. With
+// this PRI B·D3 cannot exceed 1156.253, unlike the 1211.97 screenshot, and
+// B·D5 cannot exceed 5.79 °C. The coefficients in use must differ.
 // Keep the original shifts explicit. Do not infer a new scale or feed the
 // unverified D3 directly to the reservoir table (1170..1213 m).
 const SHIFT: [f64; 8] = [0., 0., 1148.02, 0., -50., 0., 0., 0.];
 
 struct Profile {
     count: usize,
+    live_zero: LiveZero,
     analog: [Scale; 8],
     k1r: [f64; 4],
 }
@@ -80,6 +96,7 @@ const K2R: f64 = 1000.;
 const PROFILES: [Profile; 2] = [
     Profile {
         count: 9,
+        live_zero: LiveZero::Quarter,
         analog: [
             Scale(ZeroFive, 100., 112.),
             Scale(FourTwenty, 6., 58.25),
@@ -94,6 +111,7 @@ const PROFILES: [Profile; 2] = [
     },
     Profile {
         count: 8,
+        live_zero: LiveZero::Fifth,
         analog: [
             Scale(FourTwenty, 400., 150.),
             Scale(FourTwenty, 6., 37.3),
@@ -133,7 +151,7 @@ pub fn decode(source: Source, payload: &[u8]) -> Result<Measurement, String> {
                 flows: array::from_fn(|i| f64::from(raw_flows[i]) * profile.k1r[i] / K2R),
                 analog: array::from_fn(|i| {
                     let scale = profile.analog.get(i)?;
-                    Some(scale.value(raw_analog[i]?, SHIFT[i]))
+                    Some(scale.value(raw_analog[i]?, profile.live_zero, SHIFT[i]))
                 }),
                 washing: array::from_fn(|i| active & (1 << i) != 0),
                 overflow: array::from_fn(|i| active & (1 << (12 + i)) != 0),
@@ -200,7 +218,7 @@ pub fn sample_words(source: Source, tick: u64) -> ([u16; 4], [u16; 9]) {
                 3.12 + 0.09 * y,
                 1154. + 0.04 * x,
                 2.1,
-                14. + 3. * x,
+                2. + 3. * x,
                 6.5 + 0.5 * y,
                 0.08,
                 0.03,
@@ -210,8 +228,8 @@ pub fn sample_words(source: Source, tick: u64) -> ([u16; 4], [u16; 9]) {
     let flows = array::from_fn(|i| (rates[i] * K2R / profile.k1r[i]).round() as u16);
     let mut analog = [0; 9];
     for (i, scale) in profile.analog.iter().enumerate() {
-        let low = scale.value(0, SHIFT[i]);
-        let high = scale.value(u16::MAX, SHIFT[i]);
+        let low = scale.value(0, profile.live_zero, SHIFT[i]);
+        let high = scale.value(u16::MAX, profile.live_zero, SHIFT[i]);
         analog[i] = ((levels[i] - low) * 65535. / (high - low)).round() as u16;
     }
     (flows, analog)
@@ -274,6 +292,40 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "optional calibration check against two private PRI files"]
+    fn readings_saved_by_each_program_come_from_whole_raw_counts() {
+        // DOM2000 keeps the last converted value of each input as a Single.
+        // Only the right conversion maps it back to an integer raw word.
+        let root = std::path::PathBuf::from(
+            std::env::var_os("DOM2000_FIXTURES")
+                .expect("set DOM2000_FIXTURES to the local fixture directory"),
+        );
+        for (source, directory, saved) in [(A, "A", 106_040), (B, "B", 39_000)] {
+            let profile = &PROFILES[source.index()];
+            let pri = std::fs::read(root.join(directory).join("DOM2000.pri")).unwrap();
+            let mut informative = 0;
+            for (i, scale) in profile.analog.iter().enumerate() {
+                let p = saved + 4 * (64 + i);
+                let value = f32::from_le_bytes(pri[p..p + 4].try_into().unwrap());
+                let zero = scale.value(0, profile.live_zero, SHIFT[i]);
+                let count = (scale.value(u16::MAX, profile.live_zero, SHIFT[i]) - zero) / 65535.;
+                let raw = (f64::from(value) - zero) / count;
+                let step = f64::from(value.next_up() - value).abs() / count;
+                let tolerance = step.max(0.01);
+                assert!((-tolerance..=65535. + tolerance).contains(&raw));
+                assert!(
+                    (raw - raw.round()).abs() <= tolerance,
+                    "{source:?} D{}: {raw}",
+                    i + 1
+                );
+                // A single-precision D3 is too coarse to tell integers apart.
+                informative += u32::from(step < 0.1 && matches!(scale.0, FourTwenty));
+            }
+            assert!(informative >= 4);
+        }
+    }
+
+    #[test]
     fn profile_a_converts_all_three_input_types_and_retains_unscaled_d9() {
         let mut data = [0; 31];
         data[..5].copy_from_slice(&[1, 0x11, 0x22, 0xee, 0xfe]);
@@ -313,10 +365,34 @@ mod tests {
         assert_eq!(v.flows, [36., 18., 7.2, 0.]);
         assert_eq!(v.washing, array::from_fn(|i| matches!(i, 7 | 11)));
         assert_eq!(v.overflow, [false, true]);
-        close(v.analog[1], 3.413287538128891);
-        close(v.analog[2], 1158.3116666666667);
-        close(v.analog[4], 13.36343978508873);
+        close(v.analog[1], 2.730630030503113);
+        close(v.analog[2], 1156.2533333333333);
+        close(v.analog[4], 0.6907518280709834);
         close(v.analog[7], 1.0869565217391306);
+    }
+
+    #[test]
+    fn current_loop_inputs_use_the_conversion_of_their_own_profile() {
+        let at = |source, channel: usize, raw: u16| {
+            let mut data = vec![0; if source == A { 31 } else { 29 }];
+            data[0] = 1;
+            data[13 + 2 * channel..][..2].copy_from_slice(&raw.to_le_bytes());
+            instant(source, &data).analog[channel]
+        };
+        // No signal at all. A·D2 and B·D2 have the same k1 of 6.
+        close(at(A, 1, 0), -1.5);
+        close(at(B, 1, 0), -1.2);
+        close(at(A, 4, 0), -87.5);
+        close(at(B, 0, 0), -80.);
+        close(at(B, 2, 0), 1145.42);
+        close(at(B, 4, 0), -60.);
+        // Water temperature on B near zero, mid-range and full scale.
+        close(at(B, 5, 1019), -8.754091080710445);
+        close(at(B, 5, 13_086), 5.999964786872546);
+        close(at(B, 5, u16::MAX), 70.12820512820512);
+        // The 0–20 mA inputs do not depend on the profile's form.
+        close(at(A, 3, u16::MAX), 115.);
+        close(at(B, 3, u16::MAX), 119.79166666666667);
     }
 
     #[test]
