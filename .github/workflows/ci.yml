@@ -1,0 +1,82 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    env:
+      CARGO_TERM_COLOR: always
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Install stable Rust
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt,clippy
+          rustup default stable
+      - name: Test the single-file BAT on Windows PowerShell 5.1
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          if ($PSVersionTable.PSVersion.Major -ne 5 -or $PSVersionTable.PSVersion.Minor -ne 1) {
+            throw 'Windows PowerShell 5.1 is required'
+          }
+          & .\packaging\tests\collect-dom2000-logs.ps1
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      # Run before generating any files under data/.
+      - run: cargo test --locked --workspace
+      - run: python -m unittest discover -s tools/archive -v
+      - name: Verify the demo generator and every monthly report
+        shell: bash
+        run: |
+          test ! -e data/demo-30d.sqlite
+          test ! -e data/eles-example.sqlite
+          python tools/archive/prepare_demo.py
+          sha256sum data/demo-30d.sqlite data/eles-example.sqlite > target/examples.sha256
+          python tools/archive/prepare_demo.py
+          sha256sum -c target/examples.sha256
+          cargo run --locked -p eshkakon-model --example audit | python tools/archive/check_reports.py
+      - name: Check the default collector and its process lifecycle
+        shell: bash
+        run: |
+          cargo build --locked -p eshkakon-collector --bins
+          help="$(target/debug/eles-collector --help)"
+          if [[ "$help" == *--poll* ]]; then
+            echo "Unexpected polling option in a default build"
+            exit 1
+          fi
+          export ELES_BIN_DIR=target/debug
+          python -m unittest discover -s tests -p test_collector_process.py -v
+      - name: Test opt-in polling on isolated virtual ports
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          cargo build --locked -p eshkakon-collector --bins -p com_port_reader --features eshkakon-collector/bench-poll
+          ELES_BIN_DIR=target/debug READER_BIN=target/debug/com_port_reader \
+            python -m unittest discover -s tests -p 'test_*pty.py' -v
+      - name: Cross-build the 32-bit Windows binaries
+        if: runner.os == 'Windows'
+        run: |
+          rustup target add i686-pc-windows-msvc
+          cargo build --workspace --bins --locked --target i686-pc-windows-msvc

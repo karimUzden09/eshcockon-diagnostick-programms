@@ -1,0 +1,12 @@
+#!/bin/bash
+# cc-rs adds Clang's i686 target triple to the bundled SQLite compilation.
+# Zig uses x86 for that architecture. Keep the remaining flags unchanged.
+set -eu
+opts=()
+for arg in "$@"; do
+    case "$arg" in
+        --target=i686-pc-windows-gnu|--target=i686-pc-windows-gnullvm) ;;
+        *) opts+=("$arg") ;;
+    esac
+done
+exec zig cc -target x86-windows-gnu "${opts[@]}"

@@ -1,0 +1,13 @@
+[package]
+name = "eshkakon-archive"
+version = "0.1.0"
+edition = "2024"
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+eshkakon-telemetry = { path = "../telemetry" }
+rusqlite = { version = "0.37", features = ["bundled"] }
+
+[dev-dependencies]
+eshkakon-test-fixtures = { path = "../test-fixtures" }

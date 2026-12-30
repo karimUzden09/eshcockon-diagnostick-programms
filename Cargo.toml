@@ -1,0 +1,27 @@
+[workspace]
+members = ["crates/*"]
+exclude = ["com_port_reader", "research"]
+resolver = "3"
+
+[workspace.package]
+rust-version = "1.90"
+
+[package]
+name = "eshkakon"
+version = "0.1.0"
+edition = "2024"
+rust-version.workspace = true
+publish = false
+
+[features]
+default = []
+gpu = ["eshkakon-iced/gpu"]
+
+[dependencies]
+eshkakon-model = { path = "crates/model" }
+eshkakon-iced = { path = "crates/ui-iced" }
+
+[profile.release]
+opt-level = "s"
+strip = true
+panic = "abort"

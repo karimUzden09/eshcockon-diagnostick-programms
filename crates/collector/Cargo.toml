@@ -1,0 +1,19 @@
+[package]
+name = "eshkakon-collector"
+edition = "2024"
+rust-version.workspace = true
+version = "0.1.0"
+publish = false
+
+[features]
+default = []
+bench-poll = []
+
+[dependencies]
+eshkakon-telemetry = { path = "../telemetry" }
+rusqlite = { version = "0.37", features = ["bundled"] }
+serialport = { version = "4.7", default-features = false }
+ctrlc = { version = "3.4", features = ["termination"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }

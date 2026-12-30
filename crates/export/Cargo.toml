@@ -1,0 +1,13 @@
+[package]
+name = "eshkakon-export"
+version = "0.1.0"
+edition = "2024"
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+epaint_default_fonts = "0.32"
+flate2 = "1"
+pdf-writer = "0.12"
+rust_xlsxwriter = "0.92"
+ttf-parser = "0.25"

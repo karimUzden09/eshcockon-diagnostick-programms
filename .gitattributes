@@ -1,0 +1,9 @@
+* text=auto
+# Preserve cmd.exe line endings in raw downloads as well as checkouts.
+*.bat -text whitespace=cr-at-eol
+*.cmd text eol=crlf
+*.ps1 text eol=crlf
+*.sh text eol=lf
+*.command text eol=lf
+*.icns binary
+packaging/zig-* text eol=lf
