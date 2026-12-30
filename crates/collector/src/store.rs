@@ -8,7 +8,7 @@ use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const APP_ID: i64 = 0x454c4553;
-const CALIBRATION: &str = "PRI+Unit7-v1/unverified";
+const CALIBRATION: &str = "PRI+Unit7-v2/unverified";
 
 pub fn now() -> i64 {
     SystemTime::now()
