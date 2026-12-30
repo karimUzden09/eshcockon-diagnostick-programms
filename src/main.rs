@@ -1,5 +1,7 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
+mod diagnostics;
+
 use eshkakon_model::{Demo, Input, Intent};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -146,8 +148,9 @@ fn run() -> Result<ExitCode, String> {
 }
 
 fn main() -> ExitCode {
+    diagnostics::install_panic_hook();
     run().unwrap_or_else(|e| {
-        eprintln!("{e}");
+        diagnostics::report(&format!("Не удалось запустить Эшкакон.\n{e}"));
         ExitCode::FAILURE
     })
 }

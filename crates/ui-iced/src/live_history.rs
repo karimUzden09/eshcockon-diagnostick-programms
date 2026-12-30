@@ -57,7 +57,9 @@ pub(super) fn draw(b: &mut Board, m: &Demo, receipt: Option<&Result<String, Stri
             format!(
                 "Профиль {:?}  ·  {}",
                 h.channel.source(),
-                if h.error.is_some() {
+                if h.loading {
+                    "Чтение архива…"
+                } else if h.error.is_some() {
                     "Архив недоступен"
                 } else {
                     "Нет показаний"
@@ -67,6 +69,9 @@ pub(super) fn draw(b: &mut Board, m: &Demo, receipt: Option<&Result<String, Stri
             AMBER,
             true,
         );
+        if h.loading {
+            return;
+        }
         b.center(
             (w / 2., 400.),
             h.error

@@ -195,7 +195,7 @@ fn mouse_targets_are_connected() {
 }
 
 fn archive_screen() -> Screen {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data/demo-30d.sqlite");
+    let path = eshkakon_test_fixtures::month();
     let mut screen = Screen::new(Demo::default().with_archive(path));
     screen.update(Intent::Navigate(Page::Archive));
     screen
@@ -400,6 +400,31 @@ fn report_controls_export_and_replay_are_wired() {
     paint_screen(&s, (1210, 732), "reports-initial");
 }
 
+// Run actual Iced tasks without opening a native window.
+impl Screen {
+    fn drive(&mut self, message: Message) {
+        use iced::futures::StreamExt;
+        use iced_runtime::{Action, task::into_stream};
+
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let mut task = self.handle(message);
+                while let Some(mut stream) = into_stream(task) {
+                    let Some(Action::Output(msg)) = stream.next().await else {
+                        panic!("expected completion of SQLite read")
+                    };
+                    task = self.handle(msg);
+                }
+            });
+    }
+
+    fn step(&mut self, intent: Intent) {
+        self.drive(Message::Control(intent));
+    }
+}
+
 #[test]
 fn live_from_chooser_to_storage_and_back() {
     use eshkakon_model::{Input, State, live_history::Action};
@@ -412,11 +437,8 @@ fn live_from_chooser_to_storage_and_back() {
             .as_nanos()
     ));
     let db = root.join("emulator.sqlite");
-    let sample = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../data/eles-example.sqlite")
-        .canonicalize()
-        .unwrap();
-    let demo = sample.with_file_name("demo-30d.sqlite");
+    let sample = eshkakon_test_fixtures::example();
+    let demo = eshkakon_test_fixtures::month();
     let mut scr = Screen::new(
         Demo::default()
             .with_archive(demo.clone())
@@ -429,19 +451,19 @@ fn live_from_chooser_to_storage_and_back() {
         Some(Intent::Sources)
     );
     assert!(!db.exists());
-    scr.update(Intent::Sources);
+    scr.step(Intent::Sources);
     paint_screen(&scr, size, "sources");
     let pick = scr.targets.borrow().hit(Point::new(684., 369.)).unwrap().1;
     assert_eq!(pick, Intent::SelectInput(Input::Emulator));
-    scr.update(pick);
+    scr.step(pick);
     assert!(db.exists());
     // A second window can observe the same WAL database without owning the
     // emulators. Its controls must never shut down the writers in this one.
     let mut observer = Screen::new(Demo::default());
-    observer.handle(Message::Database(db.clone()));
+    observer.drive(Message::Database(db.clone()));
     assert_eq!(observer.state.input(), Input::Database);
     assert_eq!(observer.state.now().available, [true, true]);
-    observer.update(Intent::ToggleEmulator);
+    observer.step(Intent::ToggleEmulator);
     assert!(!observer.state.live().unwrap().running());
     assert!(scr.state.live().unwrap().error().is_none());
     assert_eq!(scr.state.now().available, [true, true]);
@@ -478,11 +500,11 @@ fn live_from_chooser_to_storage_and_back() {
         scr.targets.borrow().hit(Point::new(80., 788.)).unwrap().1,
         Intent::ToggleEmulator
     );
-    scr.update(Intent::Navigate(Page::Readings));
+    scr.step(Intent::Navigate(Page::Readings));
     paint_screen(&scr, size, "live-readings");
-    scr.update(Intent::Navigate(Page::Journal));
+    scr.step(Intent::Navigate(Page::Journal));
     paint_screen(&scr, size, "live-journal");
-    scr.update(Intent::Navigate(Page::Archive));
+    scr.step(Intent::Navigate(Page::Archive));
     assert!(scr.state.replay().is_none());
     assert!(
         scr.state
@@ -495,8 +517,8 @@ fn live_from_chooser_to_storage_and_back() {
             > 0
     );
     paint_screen(&scr, size, "live-archive");
-    scr.update(Intent::LiveHistory(Action::Select(Source::B)));
-    scr.update(Intent::Navigate(Page::Reports));
+    scr.step(Intent::LiveHistory(Action::Select(Source::B)));
+    scr.step(Intent::Navigate(Page::Reports));
     assert!(
         scr.state
             .live_history()
@@ -508,10 +530,10 @@ fn live_from_chooser_to_storage_and_back() {
     );
     paint_screen(&scr, compact, "live-report-compact");
     paint_screen(&scr, size, "live-report");
-    scr.update(Intent::Navigate(Page::Scheme));
+    scr.step(Intent::Navigate(Page::Scheme));
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     loop {
-        scr.update(Intent::Tick);
+        scr.step(Intent::Tick);
         let last = scr
             .state
             .live()
@@ -538,9 +560,9 @@ fn live_from_chooser_to_storage_and_back() {
             .count()
             >= 2
     );
-    scr.update(Intent::ToggleEmulator);
+    scr.step(Intent::ToggleEmulator);
     assert_eq!(scr.state.now().available, [false, false]);
-    observer.update(Intent::Tick);
+    observer.step(Intent::Tick);
     assert_eq!(observer.state.now().available, [false, false]);
     assert!(
         observer
@@ -559,30 +581,30 @@ fn live_from_chooser_to_storage_and_back() {
     assert!(scr.state.age(Source::B).is_some());
     assert!(CHANNELS.iter().all(|&c| scr.state.value(c).is_none()));
     paint_screen(&scr, size, "live-stopped");
-    scr.update(Intent::ToggleEmulator);
+    scr.step(Intent::ToggleEmulator);
     assert_eq!(scr.state.now().available, [true, true]);
-    observer.update(Intent::Tick);
+    observer.step(Intent::Tick);
     assert_eq!(observer.state.now().available, [true, true]);
     drop(observer);
-    scr.handle(Message::Database(sample));
+    scr.drive(Message::Database(sample));
     assert_eq!(scr.state.input(), Input::Database);
     assert_eq!(
         scr.state.live().unwrap().profile(Source::A).unwrap().errors,
         2
     );
     assert_eq!(scr.state.now().available, [false, false]);
-    scr.update(Intent::Navigate(Page::Readings));
+    scr.step(Intent::Navigate(Page::Readings));
     paint_screen(&scr, size, "live-example");
-    scr.update(Intent::Navigate(Page::Archive));
-    scr.update(Intent::LiveHistory(Action::Select(Source::B)));
+    scr.step(Intent::Navigate(Page::Archive));
+    scr.step(Intent::LiveHistory(Action::Select(Source::B)));
     paint_screen(&scr, compact, "live-archive-compact");
-    scr.handle(Message::Database(demo));
+    scr.drive(Message::Database(demo));
     assert!(scr.state.live().unwrap().error().is_some());
     assert!(scr.state.value(Channel::Reservoir).is_none());
-    scr.update(Intent::SelectInput(Input::Simulation));
+    scr.step(Intent::SelectInput(Input::Simulation));
     assert!(scr.state.live().is_none());
     assert!(scr.state.value(Channel::Chlorine).is_some());
-    scr.update(Intent::Navigate(Page::Archive));
+    scr.step(Intent::Navigate(Page::Archive));
     assert!(scr.state.replay().is_some());
     std::fs::remove_dir_all(&root).unwrap();
 }

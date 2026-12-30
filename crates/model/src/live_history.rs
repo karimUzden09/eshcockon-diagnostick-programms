@@ -15,6 +15,19 @@ pub enum Action {
     Newer,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Query {
+    channel: Channel,
+    pinned: Option<i64>,
+    anchor: Option<Key>,
+}
+
+impl Query {
+    pub(super) fn load(self, path: &Path) -> Result<Option<Day>, String> {
+        read(path, self.channel, self.pinned, self.anchor)
+    }
+}
+
 #[derive(Debug)]
 pub struct Sheet {
     pub doc: Document,
@@ -87,6 +100,7 @@ pub struct History {
     pinned: Option<i64>,
     pages: Vec<Key>,
     sheet: Option<Sheet>,
+    pub loading: bool,
 }
 
 impl Default for History {
@@ -98,6 +112,7 @@ impl Default for History {
             pinned: None,
             pages: Vec::new(),
             sheet: None,
+            loading: true,
         }
     }
 }
@@ -111,24 +126,33 @@ impl History {
         self.pages.len() + 1
     }
 
-    pub fn update(&mut self, path: &Path, action: Option<Action>) {
+    pub(super) fn query(&self) -> Query {
+        Query {
+            channel: self.channel,
+            pinned: self.pinned,
+            anchor: self.pages.last().copied(),
+        }
+    }
+
+    pub(super) fn select(&mut self, action: Action) {
         use Action::*;
+        let before = self.query();
         match action {
-            Some(Select(src)) => {
+            Select(src) => {
                 self.channel = super::Channel::Flow(src, 1);
                 self.pinned = None;
                 self.pages.clear();
             }
-            Some(Channel(c)) if super::CHANNELS.contains(&c) => {
+            Channel(c) if super::CHANNELS.contains(&c) => {
                 if c.source() != self.channel.source() {
                     self.pinned = None;
                     self.pages.clear();
                 }
                 self.channel = c;
             }
-            Some(PreviousDay | NextDay) => {
+            PreviousDay | NextDay => {
                 let t = self.day.as_ref().and_then(|d| {
-                    if action == Some(PreviousDay) {
+                    if action == PreviousDay {
                         d.previous
                     } else {
                         d.next
@@ -139,11 +163,11 @@ impl History {
                     self.pages.clear();
                 }
             }
-            Some(Latest) => {
+            Latest => {
                 self.pinned = None;
                 self.pages.clear();
             }
-            Some(Older) => {
+            Older => {
                 if let Some(d) = &self.day
                     && let Some(anchor) = d.older
                 {
@@ -151,12 +175,22 @@ impl History {
                     self.pages.push(anchor);
                 }
             }
-            Some(Newer) => {
+            Newer => {
                 self.pages.pop();
             }
-            Some(Channel(_)) | None => {}
+            Channel(_) => {}
         }
-        let result = read(path, self.channel, self.pinned, self.pages.last().copied());
+        // Never show or export rows for the previous profile/day while loading.
+        if self.query() != before {
+            self.loading = true;
+            self.day = None;
+            self.sheet = None;
+            self.error = None;
+        }
+    }
+
+    pub(super) fn apply(&mut self, result: Result<Option<Day>, String>) {
+        self.loading = false;
         self.error = result.as_ref().err().cloned();
         self.day = result.ok().flatten();
         self.sheet = self
@@ -164,6 +198,14 @@ impl History {
             .as_ref()
             .filter(|d| d.total > 0)
             .map(|d| report(d, self.channel.source()));
+    }
+
+    #[cfg(test)]
+    fn update(&mut self, path: &Path, action: Option<Action>) {
+        if let Some(action) = action {
+            self.select(action);
+        }
+        self.apply(self.query().load(path));
     }
 }
 
@@ -174,7 +216,7 @@ mod tests {
 
     #[test]
     fn report_and_pages_use_only_collector_rows_and_clear_on_failure() {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/eles-example.sqlite");
+        let path = eshkakon_test_fixtures::example();
         let mut view = History::default();
         view.update(&path, None);
         let first = view.day.as_ref().unwrap();
@@ -203,7 +245,7 @@ mod tests {
             let bytes = encode(&sheet.doc, format).unwrap();
             assert!(!bytes.is_empty());
         }
-        view.update(&path.with_file_name("demo-30d.sqlite"), None);
+        view.update(&eshkakon_test_fixtures::month(), None);
         assert!(view.error.is_some() && view.sheet().is_none() && view.day.is_none());
     }
 }

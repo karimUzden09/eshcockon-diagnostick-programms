@@ -5,15 +5,11 @@ use eshkakon_model::{
     Source::{A, B},
     Span, Table,
 };
-use std::path::{Path, PathBuf};
+use eshkakon_test_fixtures::month as fixture;
 
 const JUNE_15: usize = 14 * DAY;
 const FLOW_A: Channel = Channel::Flow(A, 1);
 const FLOW_B: Channel = Channel::Flow(B, 1);
-
-fn fixture() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/demo-30d.sqlite")
-}
 
 fn archive() -> Demo {
     let mut m = Demo::default().with_archive(fixture());

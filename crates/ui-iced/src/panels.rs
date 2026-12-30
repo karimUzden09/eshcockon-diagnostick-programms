@@ -29,8 +29,8 @@ fn accent(m: &Demo, c: Channel) -> Color {
 
 fn plot(b: &mut Board, m: &Demo, c: Channel, r: Rect, large: bool) {
     let [x, y, w, h] = r;
-    let points: Vec<_> = m.trend(c).collect();
-    let data = points.iter().copied().flatten();
+    let points: Vec<_> = m.trend_points(c).collect();
+    let data = points.iter().map(|point| point.value);
     let Some(first) = data.clone().next() else {
         if large {
             b.center(
@@ -52,7 +52,7 @@ fn plot(b: &mut Board, m: &Demo, c: Channel, r: Rect, large: bool) {
     } else {
         middle - spread * 0.62
     };
-    let xi = |i: usize| x + w * i as f32 / (points.len() - 1) as f32;
+    let xi = |position: f32| x + w * position;
     let yy = |v: f64| y + h * ((high - v) / (high - low)) as f32;
     if large {
         for j in 0..=4 {
@@ -108,16 +108,21 @@ fn plot(b: &mut Board, m: &Demo, c: Channel, r: Rect, large: bool) {
             run.clear();
         }
     };
-    // Finish each polyline at a missing sample. Do not join across outages.
-    for (i, p) in points.iter().enumerate() {
-        match p {
-            Some(v) => run.push((xi(i), yy(*v))),
-            None => close(&mut run),
+    for p in &points {
+        if !p.connected {
+            close(&mut run);
         }
+        run.push((xi(p.position), yy(p.value)));
     }
     close(&mut run);
-    if let Some(v) = m.value(c) {
-        b.dot((x + w, yy(v)), if large { 5. } else { 2.6 }, ink);
+    if let Some(p) = points.last()
+        && m.value(c).is_some()
+    {
+        b.dot(
+            (xi(p.position), yy(p.value)),
+            if large { 5. } else { 2.6 },
+            ink,
+        );
     }
 }
 
@@ -382,6 +387,7 @@ pub fn journal(b: &mut Board, m: &Demo) {
             Kind::System if m.live().is_some() => ("Сборщик", CYAN),
             Kind::System => ("Имитация", CYAN),
             Kind::Warning => ("Отклонение", AMBER),
+            Kind::Overflow => ("Перелив", RED),
         };
         b.label((38., y), clock(e.time), 17., SOFT);
         b.dot((176., y), 4., c);

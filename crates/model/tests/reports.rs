@@ -5,13 +5,11 @@ use eshkakon_model::{
     Source::{self, A, B},
     counter_volume, statement,
 };
-use std::{path::Path, sync::LazyLock};
+use eshkakon_test_fixtures::month as fixture;
+use std::sync::LazyLock;
 
 const D: usize = 14 * DAY;
 static DATA: LazyLock<Archive> = LazyLock::new(|| Archive::open(&fixture()).unwrap());
-fn fixture() -> std::path::PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/demo-30d.sqlite")
-}
 fn numeric(cell: &Cell) -> f64 {
     match cell {
         Cell::Number(n, _) => *n,

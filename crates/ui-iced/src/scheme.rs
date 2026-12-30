@@ -55,22 +55,30 @@ fn tank(b: &mut Board, m: &Demo, r: Rect, c: Channel, title: &str, capacity: &st
     } else {
         b.panel(r, 8., iced::color!(0x11283a));
     }
-    let level = m.value(c).unwrap_or_default();
-    let proportion = match c {
-        Reservoir => ((level - 1211.7) / 0.55) as f32,
-        Section(_) => level as f32 / 6.4,
-        _ => level as f32 / 5.4,
-    }
-    .clamp(0.2, 0.78);
-    let unverified = c == Reservoir && m.live().is_some();
-    if on && !unverified {
-        let surface = y + h * (1. - proportion);
+    let overflow = m
+        .live()
+        .and_then(|live| match (live.overflow(A, c), live.overflow(B, c)) {
+            (Some(true), Some(true)) => Some("Перелив  ·  A и B"),
+            (Some(true), _) => Some("Перелив  ·  A"),
+            (_, Some(true)) => Some("Перелив  ·  B"),
+            _ => None,
+        });
+    let water_line = m
+        .demo_fill(c)
+        .filter(|p| *p > 0.)
+        .map(|fraction| y + 3. + (h - 6.) * (1. - fraction));
+    if let Some(surface) = water_line {
+        // Flatten the wave near either edge, so neither the surface nor the
+        // gradient escapes the tank, even at 0% or 100% of the demo range.
+        let depth = y + h - 3. - surface;
+        let amplitude = depth.min(surface - y - 3.).clamp(0., 3.3) / 3.3;
         let phase = m.now().seconds as f32 * 0.52;
         let waves = |p: &mut iced::widget::canvas::path::Builder| {
             for i in 0..=50 {
                 let t = i as f32 / 50.;
-                let wave =
-                    surface + (t * 11. + phase).sin() * 2.2 + (t * 19. - phase * 0.8).cos() * 1.1;
+                let wave = surface
+                    + amplitude
+                        * ((t * 11. + phase).sin() * 2.2 + (t * 19. - phase * 0.8).cos() * 1.1);
                 let point = Point::new(x + 3. + (w - 6.) * t, wave);
                 if i == 0 {
                     p.move_to(point);
@@ -81,8 +89,15 @@ fn tank(b: &mut Board, m: &Demo, r: Rect, c: Channel, title: &str, capacity: &st
         };
         let pool = Path::new(|p| {
             waves(p);
-            p.arc_to(pt((x + w - 3., y + h - 3.)), pt((x + 3., y + h - 3.)), 5.);
-            p.arc_to(pt((x + 3., y + h - 3.)), pt((x + 3., y + 4.)), 5.);
+            let right = pt((x + w - 3., y + h - 3.));
+            let left = pt((x + 3., y + h - 3.));
+            if depth >= 9. {
+                p.arc_to(right, left, 5.);
+                p.arc_to(left, pt((x + 3., y + 4.)), 5.);
+            } else {
+                p.line_to(right);
+                p.line_to(left);
+            }
             p.close();
         });
         let gradient = gradient::Linear::new(pt((x, surface)), pt((x, y + h)))
@@ -95,13 +110,21 @@ fn tank(b: &mut Board, m: &Demo, r: Rect, c: Channel, title: &str, capacity: &st
         b.border(
             r,
             8.,
-            if hot { INK } else { tint(ink, 0.8) },
-            if hot { 2.3 } else { 1.5 },
+            if overflow.is_some() {
+                RED
+            } else if hot {
+                INK
+            } else {
+                tint(ink, 0.8)
+            },
+            if hot || overflow.is_some() { 2.3 } else { 1.5 },
         );
-        for j in 0..=8 {
-            let yy = y + 11. + j as f32 * (h - 22.) / 8.;
-            let length = if j % 4 == 0 { 12. } else { 6. };
-            b.line(&[(x + 6., yy), (x + 6. + length, yy)], tint(ink, 0.72), 1.5);
+        if m.live().is_none() {
+            for j in 0..=8 {
+                let yy = y + 11. + j as f32 * (h - 22.) / 8.;
+                let length = if j % 4 == 0 { 12. } else { 6. };
+                b.line(&[(x + 6., yy), (x + 6. + length, yy)], tint(ink, 0.72), 1.5);
+            }
         }
     }
     let display = if on {
@@ -122,8 +145,8 @@ fn tank(b: &mut Board, m: &Demo, r: Rect, c: Channel, title: &str, capacity: &st
     } else if c == Reservoir {
         // Keep the animated water line behind a dark backing when it passes
         // through either of the two reservoir labels.
-        if on {
-            let surface = h * (1. - proportion);
+        if let Some(line) = water_line {
+            let surface = line - y;
             for (offset, half_width, height) in [(21., 83., 30.), (h - 18., 99., 24.)] {
                 if (offset - surface).abs() < height / 2. + 3. {
                     b.panel(
@@ -146,7 +169,7 @@ fn tank(b: &mut Board, m: &Demo, r: Rect, c: Channel, title: &str, capacity: &st
             text,
             true,
         );
-        if unverified && on {
+        if m.live().is_some() && on {
             b.center(
                 (center, y + h - 18.),
                 "B·D3   ·   проверить шкалу",
@@ -163,8 +186,12 @@ fn tank(b: &mut Board, m: &Demo, r: Rect, c: Channel, title: &str, capacity: &st
                 true,
             );
         }
+    } else if let Some(label) = overflow {
+        b.center((center, y + 28.), display, 23., text, true);
+        b.panel([x + 8., y + 51., w - 16., 32.], 5., tint(RED, 0.15));
+        b.center((center, y + 67.), label, 17., RED, true);
     } else {
-        let baseline = if !on {
+        let baseline = if !on || m.live().is_some() {
             0.5
         } else if c == Tank300 {
             0.32

@@ -329,7 +329,7 @@ mod tests {
 
     #[test]
     fn read_june_and_check_independent_gaps_and_totals() {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/demo-30d.sqlite");
+        let path = eshkakon_test_fixtures::month();
         let archive = Archive::open(&path).unwrap();
         assert_eq!(archive.frames.len(), MINUTES);
         assert_eq!(archive.washes.len(), 360);

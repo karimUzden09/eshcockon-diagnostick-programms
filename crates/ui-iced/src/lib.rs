@@ -8,24 +8,29 @@ mod panels;
 mod reports;
 mod scheme;
 mod sources;
-use eshkakon_model::{Demo, Detail, HistoryAction, Intent, MINUTES, Page};
+use eshkakon_model::{Demo, Detail, HistoryAction, Intent, LiveResult, MINUTES, Page};
 use iced::{
-    Element, Fill, Point, Rectangle, Renderer, Size, Subscription, Theme, keyboard, mouse, theme,
-    widget::canvas, window,
+    Element, Fill, Point, Rectangle, Renderer, Size, Subscription, Task, Theme, keyboard, mouse,
+    theme, widget::canvas, window,
 };
 use paint::{BG, Board, INK, Layout, Targets};
 use std::cell::RefCell;
 use std::time::Duration;
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 enum Message {
     Control(Intent),
     Database(std::path::PathBuf),
+    Loaded(Box<LiveResult>),
 }
 
 pub fn run(init: impl Fn() -> Demo + 'static) -> iced::Result {
     iced::application(
-        move || Screen::new(init()),
+        move || {
+            let mut screen = Screen::new(init());
+            let task = screen.read_task();
+            (screen, task)
+        },
         Screen::handle,
         Screen::window_view,
     )
@@ -68,15 +73,36 @@ impl Screen {
     fn window_view(&self) -> Element<'_, Message> {
         self.view().map(Message::Control)
     }
-    fn handle(&mut self, message: Message) {
+    fn handle(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::Control(intent) => self.update(intent),
+            Message::Loaded(result) => self.state.finish_live_read(*result),
             Message::Database(path) => {
                 self.receipt = None;
                 self.state.observe(path);
             }
         }
+        self.read_task()
     }
+
+    fn read_task(&mut self) -> Task<Message> {
+        let Some(request) = self.state.take_live_read() else {
+            return Task::none();
+        };
+        Task::perform(
+            async move {
+                let fallback = request.clone();
+                let result = tokio::task::spawn_blocking(move || request.execute())
+                    .await
+                    .unwrap_or_else(|e| {
+                        fallback.failed(format!("Ошибка фонового чтения ЭЛЕС. {e}"))
+                    });
+                Box::new(result)
+            },
+            Message::Loaded,
+        )
+    }
+
     fn new(state: Demo) -> Self {
         Self {
             state,
@@ -269,6 +295,17 @@ impl canvas::Program<Intent> for Screen {
             return vec![b.f.into_geometry()];
         }
         chrome::bars(&mut b, m);
+        if m.live().is_some_and(|live| live.loading()) {
+            b.center(
+                (layout.width / 2., 412.),
+                "Чтение базы ЭЛЕС…",
+                24.,
+                INK,
+                true,
+            );
+            self.targets.replace(b.targets);
+            return vec![b.f.into_geometry()];
+        }
         if let Some(detail) = m.detail() {
             panels::detail(&mut b, m, detail);
         } else {

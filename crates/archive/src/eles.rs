@@ -19,6 +19,8 @@ pub struct View {
 #[derive(Debug, Clone)]
 pub struct Profile {
     pub state: State,
+    /// Expected sampling interval for this run. Zero only when there is no run.
+    pub interval_ms: i64,
     /// Last valid reading in this session, even after shutdown or loss of contact.
     /// Only State::Online permits treating it as a current reading.
     pub last: Option<Point>,
@@ -59,6 +61,8 @@ pub struct Point {
     pub values: [Option<f64>; CHANNELS.len()],
     /// Bit 0 represents filter 1. Several filters may be active at once.
     pub washing: u16,
+    /// The two discrete inputs in wire order, RCHV 1000 and 300 m³.
+    pub overflow: [bool; 2],
 }
 
 #[derive(Debug, Clone)]
@@ -173,7 +177,7 @@ pub fn read(path: &Path, now_ms: i64) -> Result<View, String> {
     let mut events = Vec::new();
     let mut profile = |source| load(&tx, source, &mode, now_ms, &mut events).map_err(sql_error);
     let profiles = [profile(Source::A)?, profile(Source::B)?];
-    events.sort_unstable_by_key(|(id, _)| Reverse(*id));
+    events.sort_by_key(|(id, log)| Reverse((log.at_ms, *id)));
     let events = events
         .into_iter()
         .take(120)
@@ -202,8 +206,7 @@ impl Run {
             "running" => {}
             _ => return State::Error,
         }
-        // Heartbeats are emitted every 500 ms, even during long polls and
-        // reconnect backoff. Keep the collector's own 10 s liveness rule.
+        // Keep the collector's 10 s liveness rule independent of polling.
         // An update can land just after the caller sampled its clock.
         let fresh = |at, limit| (-1000..=limit).contains(&now.saturating_sub(at));
         let limit = match mode {
@@ -221,6 +224,95 @@ impl Run {
         } else {
             State::Online
         }
+    }
+}
+
+struct EventSummary {
+    crc: u64,
+    lost: bool,
+    overflow_logged: bool,
+}
+
+fn event_summary(db: &Connection, run: i64, profile: &str) -> rusqlite::Result<EventSummary> {
+    let indexed: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='index'
+            AND tbl_name='events' AND name='events_run_kind')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !indexed {
+        // Older v1 files are read-only. Summarize them in one pass instead of
+        // scanning the whole session separately for each missing event type.
+        return db.query_row(
+            "SELECT count(*) FILTER(WHERE kind='crc'),
+                    coalesce(max(id) FILTER(WHERE kind IN ('timeout','io')),0)
+                      > coalesce(max(id) FILTER(WHERE kind='online'),0),
+                    count(*) FILTER(WHERE kind IN ('overflow_on','overflow_off')) > 0
+             FROM events WHERE run_id=? AND profile=?",
+            params![run, profile],
+            |r| {
+                Ok(EventSummary {
+                    crc: r.get(0)?,
+                    lost: r.get(1)?,
+                    overflow_logged: r.get(2)?,
+                })
+            },
+        );
+    }
+
+    // A single IN (...) ORDER BY id DESC can walk every unrelated event in
+    // the session. Seek straight to the last row of each (run_id, kind).
+    let mut stmt = db.prepare_cached(
+        "SELECT id FROM events INDEXED BY events_run_kind
+         WHERE run_id=?1 AND kind=?2 AND profile=?3 ORDER BY id DESC LIMIT 1",
+    )?;
+    let mut latest = |kind: &str| {
+        stmt.query_row(params![run, kind, profile], |r| r.get::<_, i64>(0))
+            .optional()
+    };
+    Ok(EventSummary {
+        crc: db.query_row(
+            "SELECT count(*) FROM events INDEXED BY events_run_kind
+             WHERE run_id=? AND kind='crc' AND profile=?",
+            params![run, profile],
+            |r| r.get(0),
+        )?,
+        lost: latest("timeout")?.max(latest("io")?) > latest("online")?,
+        overflow_logged: latest("overflow_on")?.is_some() || latest("overflow_off")?.is_some(),
+    })
+}
+
+// Old v1 sessions stored the bits without emitting transitions. Reconstruct
+// only what was observed in the visible sample window, never mutate the DB.
+fn legacy_overflow(source: Source, points: &[Point], events: &mut Vec<(i64, Log)>) {
+    let mut previous = [false; 2];
+    for (i, point) in points.iter().enumerate() {
+        for (index, capacity) in [1000, 300].into_iter().enumerate() {
+            let active = point.overflow[index];
+            if active == previous[index] {
+                continue;
+            }
+            let state = match (active, i) {
+                (true, 0) => "активен в начале выборки",
+                (true, _) => "обнаружен",
+                (false, _) => "снят",
+            };
+            events.push((
+                0,
+                Log {
+                    at_ms: point.at_ms,
+                    source,
+                    kind: if active {
+                        "overflow_on"
+                    } else {
+                        "overflow_off"
+                    }
+                    .into(),
+                    detail: format!("Перелив РЧВ {capacity} м³ {state} (по замерам)"),
+                },
+            ));
+        }
+        previous = point.overflow;
     }
 }
 
@@ -252,6 +344,7 @@ fn load(
     let Some(run) = run else {
         return Ok(Profile {
             state: State::Absent,
+            interval_ms: 0,
             last: None,
             points: vec![],
             counters: None,
@@ -260,7 +353,7 @@ fn load(
     };
     let key = params![run.id, name];
     let mut stmt = db.prepare_cached(
-        "SELECT at_ms,washing,r1,r2,r3,r4,d1,d2,d3,d4,d5,d6,d7,d8,d9
+        "SELECT at_ms,washing,overflow,r1,r2,r3,r4,d1,d2,d3,d4,d5,d6,d7,d8,d9
          FROM samples WHERE run_id=? AND profile=? ORDER BY id DESC LIMIT 301",
     )?;
     let mut columns = Vec::new();
@@ -279,23 +372,11 @@ fn load(
         "SELECT v1,v2,v3,v4 FROM counters WHERE run_id=? AND profile=? ORDER BY id DESC LIMIT 1",
         key, |r| Ok([r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?]),
     ).optional()?;
-    let errors = db.query_row(
-        "SELECT count(*) FROM events WHERE run_id=? AND profile=? AND kind='crc'",
-        key,
-        |r| r.get(0),
-    )?;
-    // Reopening a port does not prove that the controller has replied.
-    // The collector emits 'online' following the first valid measurement.
-    let lost = db
-        .query_row(
-            "SELECT kind!='online' FROM events WHERE run_id=? AND profile=?
-         AND kind IN ('timeout','io','online') ORDER BY id DESC LIMIT 1",
-            key,
-            |r| r.get(0),
-        )
-        .optional()?
-        .unwrap_or(false);
-    let state = run.status(mode, now, last.as_ref(), lost);
+    let summary = event_summary(db, run.id, &name)?;
+    if !summary.overflow_logged {
+        legacy_overflow(source, &points, events);
+    }
+    let state = run.status(mode, now, last.as_ref(), summary.lost);
     let mut logs = db.prepare_cached(
         "SELECT id,at_ms,kind,detail FROM events WHERE run_id=? AND profile=? ORDER BY id DESC LIMIT 120"
     )?;
@@ -314,10 +395,11 @@ fn load(
     }
     Ok(Profile {
         state,
+        interval_ms: run.interval,
         last,
         points,
         counters,
-        errors,
+        errors: summary.crc,
     })
 }
 
@@ -326,10 +408,12 @@ fn point(row: &Row<'_>, columns: &[(usize, usize)]) -> rusqlite::Result<Point> {
     for &(index, column) in columns {
         values[index] = row.get::<_, Option<f64>>(column)?.filter(|v| v.is_finite());
     }
+    let overflow: u8 = row.get(2)?;
     Ok(Point {
         at_ms: row.get(0)?,
         values,
         washing: row.get(1)?,
+        overflow: [overflow & 1 != 0, overflow & 2 != 0],
     })
 }
 
@@ -508,6 +592,81 @@ mod tests {
     }
 
     #[test]
+    fn overflow_is_profile_specific_and_legacy_events_are_only_derived_if_needed() {
+        let path = Fixture::new();
+        let db = path.writer();
+        db.execute_batch(
+            "DROP INDEX events_run_kind;
+             UPDATE runs SET interval_ms=20000;
+             INSERT INTO samples(run_id,profile,at_ms,seq,raw,r1,r2,r3,r4,washing,overflow)
+             VALUES(1,'A',100,0,zeroblob(31),0,0,0,0,0,3),
+                   (1,'A',200,1,zeroblob(31),0,0,0,0,0,3),
+                   (1,'A',300,2,zeroblob(31),0,0,0,0,0,2);",
+        )
+        .unwrap();
+        let v = path.view(500);
+        assert_eq!(v.profiles[0].interval_ms, 20000);
+        assert_eq!(v.profiles[1].interval_ms, 0);
+        assert_eq!(v.profiles[0].points[0].overflow, [true, true]);
+        assert_eq!(v.profiles[0].last.as_ref().unwrap().overflow, [false, true]);
+        assert_eq!(v.events.len(), 3);
+        assert_eq!(v.events[0].kind, "overflow_off");
+        assert!(v.events[0].detail.contains("1000"));
+        assert!(v.events.iter().all(|e| e.source == Source::A));
+        assert!(
+            v.events[1..]
+                .iter()
+                .all(|e| e.kind == "overflow_on" && e.at_ms == 100)
+        );
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM events", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+
+        db.execute_batch(
+            "CREATE INDEX events_run_kind ON events(run_id,kind,id);
+             INSERT INTO events(run_id,profile,at_ms,kind,detail)
+             VALUES(1,'A',100,'overflow_on','one'),(1,'A',100,'overflow_on','two'),
+                   (1,'A',300,'overflow_off','three');",
+        )
+        .unwrap();
+        let v = path.view(500);
+        assert_eq!(v.events.len(), 3);
+        assert_eq!(v.events[0].detail, "three");
+        assert_eq!(v.events[1].detail, "two");
+    }
+
+    #[test]
+    fn unrelated_traffic_cannot_hide_a_lost_connection_or_change_crc_counts() {
+        let path = Fixture::new();
+        let db = path.writer();
+        db.execute_batch(SAMPLE).unwrap();
+        db.execute_batch(
+            "INSERT INTO events(run_id,profile,at_ms,kind,detail)
+             VALUES(1,'A',100,'crc',''),(1,'A',200,'online',''),(1,'A',300,'timeout','');
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<20000)
+             INSERT INTO events(run_id,profile,at_ms,kind,detail)
+             SELECT 1,'A',400,'address','' FROM n;",
+        )
+        .unwrap();
+        for indexed in [true, false] {
+            if !indexed {
+                db.execute_batch("DROP INDEX events_run_kind;").unwrap();
+            }
+            let v = path.view(501);
+            assert_eq!(v.profiles[0].state, State::Stale);
+            assert_eq!(v.profiles[0].errors, 1);
+        }
+        db.execute_batch(
+            "INSERT INTO events(run_id,profile,at_ms,kind,detail)
+                          VALUES(1,'A',502,'online','')",
+        )
+        .unwrap();
+        assert_eq!(path.view(503).profiles[0].state, State::Online);
+    }
+
+    #[test]
     fn event_and_sample_windows_have_stable_bounds() {
         let path = Fixture::new();
         let db = path.writer();
@@ -532,7 +691,7 @@ mod tests {
 
     #[test]
     fn packaged_example_uses_latest_sessions_and_marks_both_as_stopped() {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/eles-example.sqlite");
+        let path = eshkakon_test_fixtures::example();
         let view = read(&path, i64::MAX).unwrap();
         assert_eq!(view.mode, "demo");
         let [a, b] = view.profiles;

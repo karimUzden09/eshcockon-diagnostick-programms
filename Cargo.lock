@@ -681,6 +681,7 @@ name = "eshkakon-archive"
 version = "0.1.0"
 dependencies = [
  "eshkakon-telemetry",
+ "eshkakon-test-fixtures",
  "rusqlite",
 ]
 
@@ -710,10 +711,12 @@ name = "eshkakon-iced"
 version = "0.1.0"
 dependencies = [
  "eshkakon-model",
+ "eshkakon-test-fixtures",
  "iced",
  "iced_runtime",
  "iced_tiny_skia",
  "png",
+ "tokio",
 ]
 
 [[package]]
@@ -724,11 +727,19 @@ dependencies = [
  "eshkakon-collector",
  "eshkakon-export",
  "eshkakon-telemetry",
+ "eshkakon-test-fixtures",
 ]
 
 [[package]]
 name = "eshkakon-telemetry"
 version = "0.1.0"
+
+[[package]]
+name = "eshkakon-test-fixtures"
+version = "0.1.0"
+dependencies = [
+ "rusqlite",
+]
 
 [[package]]
 name = "etagere"

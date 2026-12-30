@@ -2,7 +2,7 @@
 mod live;
 pub mod live_history;
 mod reports;
-pub use live::{Input, Live, State};
+pub use live::{Input, Live, LiveRead, LiveResult, State};
 pub use reports::*;
 mod replay;
 pub use eshkakon_telemetry::{
@@ -140,6 +140,15 @@ pub enum Kind {
     Loss,
     Restored,
     Warning,
+    Overflow,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct TrendPoint {
+    /// Horizontal fraction of the displayed time range.
+    pub position: f32,
+    pub value: f64,
+    pub connected: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -571,6 +580,23 @@ impl<F: Feed + Default> Station<F> {
             .then(|| self.now().value(channel))
             .filter(|n| n.is_finite())
     }
+
+    /// Illustrative ranges of the simulator and June replay only. The live
+    /// calibration does not specify the empty and full levels of each tank.
+    pub fn demo_fill(&self, channel: Channel) -> Option<f32> {
+        if self.live().is_some() {
+            return None;
+        }
+        let level = self.value(channel)?;
+        let (empty, full) = match channel {
+            Channel::Reservoir => (1211.7, 1212.25),
+            Channel::Section(_) => (0., 6.4),
+            Channel::Tank1000 | Channel::Tank300 | Channel::Uglovoy => (0., 5.4),
+            _ => return None,
+        };
+        Some(((level - empty) / (full - empty)).clamp(0., 1.) as f32)
+    }
+
     pub fn flow_state(&self, c: Channel) -> FlowState {
         if !matches!(c, Channel::Flow(_, 1..=4)) {
             return FlowState::Unmetered;
@@ -648,6 +674,27 @@ impl<F: Feed + Default> Station<F> {
             s.online(c.source()).then(|| s.value(c))
         })
     }
+
+    /// Gaps depend on the session's polling cadence. Do not insert synthetic
+    /// values into either the series or the channel statistics.
+    pub fn trend_points(&self, c: Channel) -> impl Iterator<Item = TrendPoint> + '_ {
+        let trend = self.trend(c);
+        let width = trend.len().saturating_sub(1).max(1) as f32;
+        let mut previous = None;
+        trend.enumerate().filter_map(move |(i, value)| {
+            let value = value?;
+            let connected = previous.replace(i).is_some_and(|from| {
+                self.live()
+                    .map_or_else(|| i == from + 1, |live| live.connected(c, from, i))
+            });
+            Some(TrendPoint {
+                position: i as f32 / width,
+                value,
+                connected,
+            })
+        })
+    }
+
     pub fn reading(&self, c: Channel) -> String {
         self.value(c)
             .map_or_else(|| "—".into(), |v| number(v, c.decimals()))
