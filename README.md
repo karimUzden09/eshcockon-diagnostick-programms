@@ -8,7 +8,7 @@
 
 ## Быстрый запуск без оборудования
 
-Нужны актуальный стабильный Rust с Cargo и Python 3.10+ со стандартной библиотекой. На Windows используйте инструменты сборки MSVC с Windows SDK и замените `python3` на `py -3`. Запускайте команды из корня проекта.
+Нужны Rust с Cargo (в манифестах указан минимум 1.90) и Python 3.10+ со стандартной библиотекой. На Windows используйте инструменты сборки MSVC с Windows SDK и замените `python3` на `py -3`. Запускайте команды из корня проекта.
 
 ```sh
 python3 tools/archive/prepare_demo.py
@@ -34,33 +34,42 @@ cargo run --locked
 | [com-port-reader](crates/com-port-reader/README.md) | Утилита `com_port_reader` для приёма необработанных байтов на выделенном входе |
 | [tools/archive](tools/archive/README.md) | Генерация данных, импорт копий DOM2000, независимая проверка ведомостей |
 | [packaging](packaging) | Сборка для macOS и Windows x86, сценарии запуска и [одиночный BAT для журналов](packaging/collect-dom2000-logs.bat) |
-| [experiments](experiments) | Изолированные пробы интерфейсов Iced и GPUI. В основную сборку не входят |
+| [Ветка experiments/ui-probes](https://github.com/karimUzden09/eshcockon-diagnostick-programms/tree/experiments/ui-probes) | Изолированные пробы интерфейсов Iced и GPUI |
 
 Для Windows x86 с установленной целью Rust и MSVC выполните `cargo build --locked --release --workspace --bins --target i686-pc-windows-msvc`. Скопируйте обе демонстрационные базы рядом с `eshkakon.exe`. Сценарий `packaging/windows-x86.sh` предназначен для кросс-сборки на Mac с Zig и LLVM.
 
 ## Проверки
 
-После подготовки примеров выполните следующие команды. В Windows для конвейера сверки используйте `cmd.exe`.
+В чистом клоне тесты сами создают временные базы. Нужен интерпретатор Python 3.10+ с SQLite 3.37+ для интеграционных проверок. По умолчанию тесты Rust ищут `python` в Windows и `python3` в Unix. В переменной `PYTHON` можно задать путь к интерпретатору.
 
 ```sh
 cargo fmt --all -- --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked --workspace
 python3 -m unittest discover -s tools/archive
+```
+
+Для отдельной сверки 167 ведомостей создайте демонстрационный месяц и запустите расчёт. В Windows для конвейера используйте `cmd.exe`.
+
+```sh
+python3 tools/archive/prepare_demo.py
 cargo run --locked -p eshkakon-model --example audit | python3 tools/archive/check_reports.py
 ```
 
-Для проверки фоновых процессов и виртуальных портов на macOS или Linux выполните
+Для проверки фоновых процессов и виртуальных портов на macOS или Linux соберите отдельную стендовую версию. В обычной сборке активный опрос отключён.
 
 ```sh
-cargo build --locked -p eshkakon-collector --bins -p com_port_reader
-ELES_BIN_DIR="$PWD/target/debug" READER_BIN="$PWD/target/debug/com_port_reader" \
+cargo build --locked -p eshkakon-collector --bins -p com_port_reader \
+  --features eshkakon-collector/bench-poll --target-dir target/bench
+ELES_BIN_DIR="$PWD/target/bench/debug" READER_BIN="$PWD/target/bench/debug/com_port_reader" \
   python3 -m unittest discover -s tests -v
 ```
 
 Одна дополнительная проверка калибровок требует локальных копий `A/DOM2000.pri` и `B/DOM2000.pri` в папке `DOM2000_FIXTURES`. Она исключена из обычного прогона. Для неё предусмотрен запуск `cargo test --locked -p eshkakon-collector --lib scales_match_supplied_object_two_pri_files -- --ignored`.
 
 ## Что проверяем дальше
+
+[План следующих изменений](docs/roadmap.md) · [Проверки GitHub Actions](.github/workflows/ci.yml)
 
 Эмулятор проверяет внутреннюю согласованность реализации. Обмен с физическим контроллером и коэффициенты конкретных профилей предстоит подтвердить. Используйте активный опрос только на изолированном стенде. Не открывайте порт, занятый работающей DOM2000.
 
