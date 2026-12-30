@@ -1,0 +1,11 @@
+[package]
+name = "eshkakon-collector"
+edition = "2024"
+version = "0.1.0"
+publish = false
+
+[dependencies]
+eshkakon-telemetry = { path = "../telemetry" }
+rusqlite = { version = "0.37", features = ["bundled"] }
+serialport = { version = "4.7", default-features = false }
+ctrlc = { version = "3.4", features = ["termination"] }

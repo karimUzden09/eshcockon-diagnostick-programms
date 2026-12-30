@@ -1,0 +1,23 @@
+[workspace]
+members = ["crates/*"]
+exclude = ["experiments/ui-probe", "experiments/gpui-probe", "com_port_reader", "research"]
+resolver = "3"
+
+[package]
+name = "eshkakon"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[features]
+default = []
+gpu = ["eshkakon-iced/gpu"]
+
+[dependencies]
+eshkakon-model = { path = "crates/model" }
+eshkakon-iced = { path = "crates/ui-iced" }
+
+[profile.release]
+opt-level = "s"
+strip = true
+panic = "abort"

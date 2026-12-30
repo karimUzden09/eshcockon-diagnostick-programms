@@ -1,0 +1,12 @@
+[package]
+name = "com_port_reader"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+clap = { version = "4.5.31", features = ["derive"] }
+serial2 = { version = "0.2.28", features = ["unix", "windows"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
