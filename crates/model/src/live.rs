@@ -537,6 +537,11 @@ mod tests {
                 ("overflow_off", A, "Перелив РЧВ 300 м³ снят"),
                 ("overflow_on", B, "Перелив РЧВ 300 м³"),
                 ("extended", A, "Расширенный блок"),
+                (
+                    "db_loss",
+                    B,
+                    "Потеряно замеров 3, блоков счётчиков 0, событий 0",
+                ),
             ]
             .map(|(kind, source, detail)| Log {
                 at_ms: 300_000,
@@ -556,6 +561,8 @@ mod tests {
         assert_eq!(m.log()[1].kind, Kind::Overflow);
         assert!(m.log()[1].message.starts_with('B'));
         assert_eq!(m.log()[2].kind, Kind::System);
+        assert_eq!(m.log()[3].kind, Kind::Warning);
+        assert!(m.log()[3].message.chars().count() <= 64);
         assert_eq!(m.value(Channel::Tank1000), Some(0.));
         assert!(
             super::super::CHANNELS

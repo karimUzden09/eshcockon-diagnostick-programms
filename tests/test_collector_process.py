@@ -159,6 +159,7 @@ class CollectorProcess(unittest.TestCase):
                     child.kill()
                     child.wait(timeout=5)
         self.assertEqual(self.query("SELECT state,dropped_samples FROM runs"), [('stopped', 0)])
+        self.assertEqual(self.query("SELECT count(*) FROM events WHERE kind='db_loss'"), [(0,)])
         self.assertEqual(self.query("SELECT count(*) FROM events WHERE kind='error'"), [(0,)])
         samples = self.query('SELECT seq,at_ms FROM samples ORDER BY id')
         self.assertGreater(sum(start < at < end for _, at in samples), 5)

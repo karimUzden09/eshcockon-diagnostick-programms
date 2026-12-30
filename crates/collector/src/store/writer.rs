@@ -212,14 +212,19 @@ impl Store {
             }
         }
         if let Some(r) = &w.retry {
-            let detail = format!(
-                "Запись в SQLite возобновлена через {} мс. Потеряно показаний {}, блоков счётчиков {}, событий {}",
-                r.since.elapsed().as_millis(),
-                r.lost_samples,
-                r.lost_counters,
-                r.lost_events
-            );
-            sink.event(now(), "db_recovered", &detail, None, None)?;
+            let at = now();
+            let delay = r.since.elapsed().as_millis();
+            let detail = format!("Запись в SQLite возобновлена через {delay} мс");
+            sink.event(at, "db_recovered", &detail, None, None)?;
+            // The journal shows the latest row first. Keep losses visible
+            // as a warning, separately from the green recovery message.
+            if r.lost_samples != 0 || r.lost_counters != 0 || r.lost_events != 0 {
+                let losses = format!(
+                    "Потеряно замеров {}, блоков счётчиков {}, событий {}",
+                    r.lost_samples, r.lost_counters, r.lost_events
+                );
+                sink.event(at, "db_loss", &losses, None, None)?;
+            }
         }
         let beat = Instant::now() >= w.next_beat || w.retry.is_some() || w.first_foreign.is_some();
         if beat || finish.is_some() {
@@ -370,7 +375,7 @@ impl Sink<'_> {
                     self.event(
                         at,
                         "extended",
-                        "Блок счётчиков 25 байт, 6 дополнительных байтов без расшифровки",
+                        "Блок счётчиков 25 байт, 6 байтов не расшифрованы",
                         Some(frame.seq),
                         None,
                     )?;
@@ -503,6 +508,15 @@ mod tests {
                 3
             );
             assert_eq!(scalar(&other, "SELECT dropped_samples FROM runs"), 3);
+            let (kind, detail): (String, String) = other
+                .query_row(
+                    "SELECT kind,detail FROM events ORDER BY id DESC LIMIT 1",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(kind, "db_loss");
+            assert_eq!(detail, "Потеряно замеров 3, блоков счётчиков 0, событий 0");
             assert_eq!(
                 scalar(
                     &other,
