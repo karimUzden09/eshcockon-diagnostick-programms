@@ -4,6 +4,8 @@
 
 ## Демонстрация и проверка ведомостей
 
+Если вы уже запускали `python3 tools/archive/prepare_demo.py` из корня проекта, переходите сразу к тестам. Этот сценарий готовит обе демонстрационные базы.
+
 ```sh
 python3 tools/archive/generate_demo.py
 python3 -m unittest discover -s tools/archive

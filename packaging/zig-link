@@ -1,0 +1,16 @@
+#!/bin/bash
+set -eu
+opts=()
+while (($#)); do
+  arg=$1; shift
+  case "$arg" in
+    -nolibc|--unwindlib=libunwind|-static-libgcc|-lmingw32|-lmingwex|-lmsvcrt|-Wl,-Bdynamic|-Wl,-Bstatic) ;;
+    -lsynchronization) opts+=("$BUILDROOT/bin/sync.a") ;;
+    -lwindows.0.52.0) opts+=("$CARGO_HOME"/registry/src/*/windows_i686_gnullvm-0.52.6/lib/libwindows.0.52.0.a) ;;
+    -L)
+      if [[ "$1" != */rustlib/i686-pc-windows-gnullvm/lib || -d "$1" ]]; then opts+=("-L" "$1"); fi
+      shift ;;
+    *) opts+=("$arg") ;;
+  esac
+done
+exec zig cc -target x86-windows-gnu -lunwind "${opts[@]}"

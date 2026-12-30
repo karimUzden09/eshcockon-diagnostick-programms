@@ -79,3 +79,5 @@ captures/
 # Build inputs only
 !crates/export/Ubuntu-Font-Licence.txt
 !crates/telemetry/reference/volume.csv
+
+!docs/simulation.png
