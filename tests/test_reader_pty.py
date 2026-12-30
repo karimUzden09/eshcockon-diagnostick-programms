@@ -10,6 +10,7 @@ emulator replies are mirrored to the reader on a third openpty() pair.
 from contextlib import ExitStack
 from pathlib import Path
 import binascii
+import json
 import os
 import re
 import select
@@ -19,6 +20,7 @@ import sys
 import tempfile
 import time
 import unittest
+import zipfile
 
 from test_collector_pty import BIN_DIR, ESCAPED, frame, send_fragments, virtual_port
 
@@ -115,6 +117,46 @@ class ReaderPTY(unittest.TestCase):
         self.assertFalse(select.select([master], [], [], 0.1)[0], "Reader echoed data")
         self.assertIsNone(reader.poll())
 
+    def test_idle_timed_reader_reports_no_data(self):
+        tap, path = self.stack.enter_context(virtual_port())
+        archive = self.folder / "empty.zip"
+        reader = self.launch(READER, "--serial", path, "--duration", "1", "--archive", archive)
+        self.assertNotEqual(reader.wait(timeout=4), 0)
+        self.assertIn("Нет принятых байтов", reader.stderr.read().decode())
+        self.assertFalse(archive.exists())
+        self.assertFalse(select.select([tap], [], [], 0)[0], "Reader transmitted while idle")
+
+    def check_archive(self, tap, path, expected):
+        # Replay only the emulator's bytes into the now-idle PTY. The analysis
+        # must preserve the bad CRC as well as all zeroes and escaped bytes.
+        archive = self.folder / "Проверка записи.zip"
+        reader = self.launch(READER, "--serial", path, "--duration", "1", "--archive", archive)
+        send_fragments(tap, expected)
+        self.assertEqual(reader.wait(timeout=4), 0, reader.stderr.read())
+        self.assertFalse(select.select([tap], [], [], 0)[0], "Reader transmitted during capture")
+        with zipfile.ZipFile(archive) as z:
+            self.assertEqual(z.read("raw/data.bin"), expected)
+            settings = json.loads(z.read("settings.json"))
+            self.assertEqual(settings["origin"], "serial")
+            self.assertEqual(settings["port"], path)
+            self.assertEqual((settings["baud"], settings["format"]), (28800, "8N2"))
+            self.assertIsInstance(settings["started_unix_ms"], int)
+            events = [json.loads(row) for row in z.read("events.jsonl").splitlines()]
+            self.assertGreater(len(events), 1)
+            self.assertTrue(all(e["direction"] == "unknown" for e in events))
+            times = [e["at_us"] for e in events]
+            self.assertTrue(all(isinstance(t, int) and t >= 0 for t in times))
+            self.assertEqual(times, sorted(times))
+            self.assertEqual(sum(e["length"] for e in events), len(expected))
+            summary = z.read("summary.txt").strip()
+            lines = summary.splitlines()
+            self.assertIn(b"TX: 0", lines)
+            self.assertIn(f"RX: {POLLS * 2 - 1}".encode(), lines)
+            self.assertIn(b"CRC: 1", lines)
+        result = subprocess.run([READER, "--analyze", archive], timeout=4,
+                                capture_output=True, check=True)
+        self.assertEqual(result.stdout.strip(), summary)
+
     def capture(self, profile, sensors):
         client, collector_path = self.stack.enter_context(virtual_port())
         server, emulator_path = self.stack.enter_context(virtual_port())
@@ -169,6 +211,7 @@ class ReaderPTY(unittest.TestCase):
         self.assertIn(reader.wait(timeout=3), (0, -signal.SIGTERM), reader.stderr.read())
         self.assertEqual(output.read_bytes(), expected)
         self.assertFalse(select.select([tap], [], [], 0)[0], "Reader transmitted on exit")
+        self.check_archive(tap, reader_path, expected)
         if directory := os.environ.get("READER_DEMO_DIR"):
             data = output.read_bytes()
             with (Path(directory) / f"emulator-{profile}.bin").open("xb") as dest:
