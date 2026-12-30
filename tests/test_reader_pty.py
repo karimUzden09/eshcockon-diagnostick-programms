@@ -1,6 +1,7 @@
 """Compare raw com_port_reader output with the real ELES emulator on private PTYs.
 
-    ELES_BIN_DIR=dist/eles-macos-arm64 READER_BIN=dist/com-port-reader-macos-arm64/com_port_reader \
+    # Build the bench-poll binaries as described in README.md.
+    ELES_BIN_DIR=target/bench/debug READER_BIN=target/bench/debug/com_port_reader \
         python3 -B tests/test_reader_pty.py -v
 
 The collector and emulator exchange bytes through two separate PTYs. Only

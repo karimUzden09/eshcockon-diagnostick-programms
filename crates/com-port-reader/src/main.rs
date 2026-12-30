@@ -87,6 +87,21 @@ fn parse_flow(value: &str) -> Result<FlowControl, &'static str> {
     }
 }
 
+// serial2 exposes the windows-sys DCB. Preserve every flag except the two
+// two-bit fDtrControl and fRtsControl fields; RTS/CTS owns RTS in handshake mode.
+#[cfg(any(windows, test))]
+fn windows_control_lines(flags: u32, args: &Args) -> u32 {
+    const DTR: u32 = 4;
+    const RTS: u32 = 12;
+    const CONTROL_MASK: u32 = (3 << DTR) | (3 << RTS);
+    let rts = if args.set_flow_control == FlowControl::RtsCts {
+        2 // RTS_CONTROL_HANDSHAKE
+    } else {
+        u32::from(args.rts)
+    };
+    (flags & !CONTROL_MASK) | (u32::from(args.dtr) << DTR) | (rts << RTS)
+}
+
 fn configure(mut settings: Settings, args: &Args) -> io::Result<Settings> {
     if args.raw {
         settings.set_raw();
@@ -100,12 +115,7 @@ fn configure(mut settings: Settings, args: &Args) -> io::Result<Settings> {
     {
         // Apply both control lines in the same SetCommState as the line format.
         let dcb = settings.as_raw_dbc_mut();
-        dcb.set_fDtrControl(u32::from(args.dtr));
-        dcb.set_fRtsControl(if args.set_flow_control == FlowControl::RtsCts {
-            2 // RTS_CONTROL_HANDSHAKE
-        } else {
-            u32::from(args.rts)
-        });
+        dcb._bitfield = windows_control_lines(dcb._bitfield, args);
     }
     Ok(settings)
 }
@@ -276,6 +286,24 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_dcb_changes_only_dtr_and_rts_fields() {
+        let mut args = Args::try_parse_from(["reader", "--serial", "COM3"]).unwrap();
+        for flags in [0, u32::MAX, 0x5a5a_a5a5] {
+            let other = flags & !0x3030;
+            args.set_flow_control = FlowControl::None;
+            args.dtr = true;
+            args.rts = true;
+            assert_eq!(windows_control_lines(flags, &args), other | 0x1010);
+            args.dtr = false;
+            assert_eq!(windows_control_lines(flags, &args), other | 0x1000);
+            args.rts = false;
+            assert_eq!(windows_control_lines(flags, &args), other);
+            args.set_flow_control = FlowControl::RtsCts;
+            assert_eq!(windows_control_lines(flags, &args), other | 0x2000);
+        }
+    }
     use std::io::ErrorKind;
 
     #[test]

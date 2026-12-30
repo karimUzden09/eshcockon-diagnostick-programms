@@ -6,12 +6,12 @@ use std::time::Duration;
 pub const COLLECTOR: &str = "Сборщик ЭЛЕС-320 · Эшкакон
 
   eles-collector --demo [--profile A|B] [--db eles-demo.sqlite] [--fault-every N]
-  eles-collector --port ПОРТ --profile A|B --db ФАЙЛ [--poll]
+  eles-collector --port ПОРТ --profile A|B --db ФАЙЛ
   eles-collector --status|--stop [--profile A|B] [--db ФАЙЛ]
 
 --background    Запуск отдельного фонового процесса. Без флага остановка по Ctrl+C.
+--supervise     До трёх перезапусков при сбое непрерывного приёма или демо.
 --port          Пассивный приём 28800 8N2, без отправки байтов.
---poll          Активный опрос только на изолированном стенде с эмулятором.
 --interval-ms   Интервал опроса. По умолчанию 20000, в демо 1000.
 --timeout-ms    Ожидание ответа 5000 мс, в пассивном режиме 65000 мс.
 --count N       Завершить после N циклов демо или стендового опроса.
@@ -21,6 +21,10 @@ pub const COLLECTOR: &str = "Сборщик ЭЛЕС-320 · Эшкакон
 
 Профили A и B хранятся отдельно. Для каждого режима нужна своя локальная база.
 Калибровка предварительная. Управление оборудованием не реализовано.";
+
+#[cfg(feature = "bench-poll")]
+pub const BENCH: &str =
+    "--poll          Активный опрос только на изолированном стенде с эмулятором.";
 
 pub const EMULATOR: &str = "Эмулятор ЭЛЕС-320 · только изолированная пара виртуальных портов
   eles-emulator --port ПОРТ --profile A|B [--fault-every N]
@@ -56,7 +60,14 @@ pub fn parse(mut args: impl Iterator<Item = String>, emulator: bool) -> Result<(
     let mut options = BTreeMap::new();
     while let Some(key) = args.next() {
         let value = match key.as_str() {
-            "--poll" | "--demo" | "--status" | "--stop" | "--background" => String::new(),
+            #[cfg(not(feature = "bench-poll"))]
+            "--poll" => return Err(
+                "Активный опрос отключён в этой сборке. Используйте --demo для проверки без порта."
+                    .into(),
+            ),
+            #[cfg(feature = "bench-poll")]
+            "--poll" => String::new(),
+            "--demo" | "--status" | "--stop" | "--background" | "--supervise" => String::new(),
             "--port" | "--profile" | "--db" | "--interval-ms" | "--timeout-ms" | "--count"
             | "--fault-every" => args
                 .next()
@@ -109,7 +120,10 @@ pub fn parse(mut args: impl Iterator<Item = String>, emulator: bool) -> Result<(
                 if !explicit_db {
                     return Err("Для порта укажите отдельный файл --db".into());
                 }
-                cfg.poll = options.remove("--poll").is_some();
+                #[cfg(feature = "bench-poll")]
+                {
+                    cfg.poll = options.remove("--poll").is_some();
+                }
                 cfg.interval = Duration::from_secs(20);
                 cfg.timeout = Duration::from_millis(
                     take_number(&mut options, "--timeout-ms", 100, 3600000)?
@@ -130,6 +144,12 @@ pub fn parse(mut args: impl Iterator<Item = String>, emulator: bool) -> Result<(
                     return Err("Для опроса --timeout-ms должен быть меньше --interval-ms".into());
                 }
             }
+            cfg.supervise = options.remove("--supervise").is_some();
+            if cfg.supervise && (cfg.poll || cfg.count.is_some()) {
+                return Err(
+                    "Перезапуск доступен только для непрерывного демо и пассивного приёма.".into(),
+                );
+            }
         }
     }
     if let Some((key, _)) = options.first_key_value() {
@@ -148,6 +168,9 @@ mod tests {
             "--port COM5",
             "--port COM5 --profile A",
             "--demo --poll",
+            "--demo --count 10 --supervise",
+            "--port COM1 --profile A --db x --poll --supervise",
+            "--status --supervise",
             "--demo --port COM5",
             "--demo --fault-every 0",
             "--profile A --profile B --demo",
@@ -168,6 +191,19 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn polling_needs_a_bench_build() {
+        let args = "--port COM1 --profile A --db test --poll";
+        let result = parse(args.split_whitespace().map(str::to_string), false);
+        #[cfg(not(feature = "bench-poll"))]
+        {
+            assert!(result.is_err());
+            assert!(!COLLECTOR.contains("--poll"));
+        }
+        #[cfg(feature = "bench-poll")]
+        assert_eq!(result.unwrap().0.mode(), "poll");
+    }
+
     #[test]
     fn port_defaults_to_silent() {
         let (cfg, _) = parse(

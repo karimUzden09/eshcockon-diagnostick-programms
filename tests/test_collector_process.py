@@ -110,6 +110,60 @@ class CollectorProcess(unittest.TestCase):
                          [(1,),(2,)])
         self.assertEqual(self.query('PRAGMA integrity_check'), [('ok',)])
 
+    def test_supervisor_restarts_failed_session_but_respects_stop(self):
+        # Fail only the first synthetic session. The replacement uses the
+        # same DB, so a valid worker can prove that it resumed collecting.
+        with subprocess.Popen([self.app, '--db', self.db, '--demo', '--supervise',
+                               '--interval-ms', '50'], stdout=subprocess.DEVNULL,
+                              stderr=subprocess.PIPE) as parent:
+            try:
+                self.assertIn(b'READY', parent.stderr.readline())
+                self.wait_for('SELECT count(*)>0 FROM samples', [(1,)])
+                with closing(sqlite3.connect(self.db)) as db:
+                    db.execute("""CREATE TRIGGER fail_first BEFORE INSERT ON samples
+                                  WHEN NEW.run_id=1
+                                  BEGIN SELECT RAISE(FAIL, 'test worker failure'); END""")
+                    db.commit()
+                self.wait_for("SELECT count(*)>0 FROM samples WHERE run_id=2", [(1,)])
+                self.cli('--stop')
+                self.assertEqual(parent.wait(timeout=5), 0, parent.stderr.read())
+            finally:
+                if parent.poll() is None:
+                    self.cli('--stop')
+                    parent.wait(timeout=5)
+        self.assertEqual(self.query("SELECT state FROM runs ORDER BY id"), [('error',), ('stopped',)])
+        self.assertEqual(self.query("SELECT count(*) FROM events WHERE kind='error'"), [(1,)])
+
+    def test_write_lock_longer_than_sqlite_default_preserves_sample_times(self):
+        # A second writer blocks both the heartbeat and samples for longer
+        # than sqlite3's old five-second timeout. No restart or port is needed.
+        with subprocess.Popen([self.app, '--db', self.db, '--demo', '--count', '600',
+                               '--interval-ms', '50'], stdout=subprocess.DEVNULL,
+                              stderr=subprocess.PIPE) as child:
+            try:
+                self.assertIn(b'READY', child.stderr.readline())
+                self.wait_for('SELECT count(*)>0 FROM samples', [(1,)])
+                with closing(sqlite3.connect(self.db)) as other:
+                    other.execute('BEGIN IMMEDIATE')
+                    start = time.time_ns() // 1_000_000
+                    time.sleep(5.7)
+                    end = time.time_ns() // 1_000_000
+                    other.commit()
+                self.wait_for("SELECT count(*) FROM events WHERE kind='db_recovered'", [(1,)])
+                self.cli('--stop')
+                self.assertEqual(child.wait(timeout=4), 0, child.stderr.read())
+            finally:
+                if child.poll() is None:
+                    child.kill()
+                    child.wait(timeout=5)
+        self.assertEqual(self.query("SELECT state,dropped_samples FROM runs"), [('stopped', 0)])
+        self.assertEqual(self.query("SELECT count(*) FROM events WHERE kind='error'"), [(0,)])
+        samples = self.query('SELECT seq,at_ms FROM samples ORDER BY id')
+        self.assertGreater(sum(start < at < end for _, at in samples), 5)
+        self.assertEqual([seq for seq, _ in samples], [(2*i) % 256 for i in range(len(samples))])
+        self.assertEqual(self.query('SELECT seq FROM counters ORDER BY id'),
+                         [(seq,) for seq, _ in samples])
+
 
 if __name__ == '__main__':
     unittest.main()

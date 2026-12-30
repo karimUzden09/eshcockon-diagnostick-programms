@@ -1,8 +1,10 @@
 #!/bin/bash
 set -eu
 cd "$(dirname "$0")/.."
-export ELES_BIN_DIR="$PWD/dist/eles-macos-arm64"
-export READER_BIN="$PWD/dist/com-port-reader-macos-arm64/com_port_reader"
+cargo build --locked -p eshkakon-collector --bins -p com_port_reader \
+    --features eshkakon-collector/bench-poll --target-dir target/bench
+export ELES_BIN_DIR="$PWD/target/bench/debug"
+export READER_BIN="$ELES_BIN_DIR/com_port_reader"
 for bin in "$READER_BIN" "$ELES_BIN_DIR/eles-collector" "$ELES_BIN_DIR/eles-emulator"; do
     if [[ ! -x "$bin" ]]; then
         echo "Не найден исполняемый файл $bin" >&2

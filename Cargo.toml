@@ -1,12 +1,16 @@
 [workspace]
 members = ["crates/*"]
-exclude = ["experiments/ui-probe", "experiments/gpui-probe", "com_port_reader", "research"]
+exclude = ["com_port_reader", "research"]
 resolver = "3"
+
+[workspace.package]
+rust-version = "1.90"
 
 [package]
 name = "eshkakon"
 version = "0.1.0"
 edition = "2024"
+rust-version.workspace = true
 publish = false
 
 [features]

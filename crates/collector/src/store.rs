@@ -1,4 +1,6 @@
-use crate::{Config, Result, measure::Measurement, wire::Frame};
+mod writer;
+
+use crate::{Config, Result};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use std::fs::File;
 use std::path::Path;
@@ -19,6 +21,7 @@ pub struct Store {
     pub run: i64,
     profile: String,
     _lock: File,
+    writer: writer::Writer,
 }
 
 /// Reserve the profile before publishing a new run. The two-profile demo
@@ -36,6 +39,11 @@ fn signature(db: &Connection) -> rusqlite::Result<(i64, i64)> {
     ))
 }
 
+fn has_run_field(db: &Connection, field: &str) -> rusqlite::Result<bool> {
+    db.prepare("SELECT 1 FROM pragma_table_info('runs') WHERE name = ?")?
+        .exists([field])
+}
+
 fn init(db: &mut Connection, mode: &str) -> Result<()> {
     db.pragma_update(None, "foreign_keys", true)?;
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -51,6 +59,26 @@ fn init(db: &mut Connection, mode: &str) -> Result<()> {
         return Err(
             format!("База уже используется для {old}. Для {mode} нужен отдельный файл.").into(),
         );
+    }
+    // Additive changes keep version 1 readable by older clients. Never
+    // change an unrelated database or migrate a file opened for inspection.
+    if sig == (APP_ID, 1) {
+        tx.execute_batch("CREATE INDEX IF NOT EXISTS events_run_kind ON events(run_id,kind,id)")?;
+        if !has_run_field(&tx, "foreign_frames")? {
+            // Older collectors logged every echo. Preserve their counts while
+            // retaining historical events exactly as they were captured.
+            tx.execute_batch(
+                "ALTER TABLE runs ADD COLUMN foreign_frames INTEGER NOT NULL DEFAULT 0;
+                 UPDATE runs SET foreign_frames=(
+                     SELECT count(*) FROM events WHERE run_id=runs.id AND kind='address'
+                 )",
+            )?;
+        }
+        if !has_run_field(&tx, "dropped_samples")? {
+            tx.execute_batch(
+                "ALTER TABLE runs ADD COLUMN dropped_samples INTEGER NOT NULL DEFAULT 0",
+            )?;
+        }
     }
     tx.commit()?;
     let wal: String = db.query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))?;
@@ -122,11 +150,15 @@ impl Reserved {
         )?;
         let run = tx.last_insert_rowid();
         tx.commit()?;
+        // Long lock waits in the port loop would lose bytes. Defer busy
+        // writes to the bounded in-memory queue instead.
+        db.busy_timeout(Duration::from_millis(5))?;
         Ok(Store {
             db,
             run,
             profile,
             _lock: lock,
+            writer: writer::Writer::default(),
         })
     }
 }
@@ -135,103 +167,6 @@ impl Store {
     pub fn start(cfg: &Config) -> Result<Self> {
         Reserved::open(cfg, None)?.start(cfg)
     }
-    pub fn heartbeat(&self) -> Result<bool> {
-        let n = self.db.execute(
-            "UPDATE runs SET heartbeat_ms=? WHERE id=? AND stop_requested=0 AND state='running'",
-            params![now(), self.run],
-        )?;
-        Ok(n != 0)
-    }
-    pub fn finish(&self, ok: bool) -> Result<()> {
-        self.db.execute(
-            "UPDATE runs SET stopped_ms=?1,heartbeat_ms=?1,state=?2 WHERE id=?3",
-            params![now(), if ok { "stopped" } else { "error" }, self.run],
-        )?;
-        Ok(())
-    }
-    pub fn event(&self, kind: &str, detail: &str) -> Result<()> {
-        self.db.execute(
-            "INSERT INTO events(run_id,profile,at_ms,kind,detail) VALUES(?,?,?,?,?)",
-            params![self.run, self.profile, now(), kind, detail],
-        )?;
-        Ok(())
-    }
-    // Keep an unexpected telemetry layout for offline comparison with the
-    // original installation, but never promote it to a valid measurement.
-    pub fn rejected(&self, frame: &Frame, reason: &str) -> Result<()> {
-        let payload = matches!(frame.raw.first(), Some(0x01 | 0x80)).then_some(&frame.raw);
-        self.db.execute(
-            "INSERT INTO events(run_id,profile,at_ms,kind,detail,seq,raw)
-             VALUES(?,?,?,'payload',?,?,?)",
-            params![self.run, self.profile, now(), reason, frame.seq, payload],
-        )?;
-        Ok(())
-    }
-    pub fn record(&self, frame: &Frame, measurement: Measurement) -> Result<()> {
-        // Each independently verified block is durable even if the second one is lost.
-        match measurement {
-            Measurement::Instant(v) => {
-                let [r1, r2, r3, r4] = v.flows;
-                let [d1, d2, d3, d4, d5, d6, d7, d8, d9] = v.analog;
-                let mut insert = self.db.prepare_cached(
-                    "INSERT INTO samples(run_id,profile,at_ms,seq,raw,r1,r2,r3,r4,
-                                         d1,d2,d3,d4,d5,d6,d7,d8,d9,washing,overflow)
-                     VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                )?;
-                insert.execute(params![
-                    self.run,
-                    self.profile,
-                    now(),
-                    frame.seq,
-                    frame.raw,
-                    r1,
-                    r2,
-                    r3,
-                    r4,
-                    d1,
-                    d2,
-                    d3,
-                    d4,
-                    d5,
-                    d6,
-                    d7,
-                    d8,
-                    d9,
-                    mask(&v.washing),
-                    mask(&v.overflow)
-                ])?;
-            }
-            Measurement::Counters(v) => {
-                let [c1, c2, c3, c4] = v.raw;
-                let [v1, v2, v3, v4] = v.volumes;
-                self.db
-                    .prepare_cached(
-                        "INSERT INTO counters(run_id,profile,at_ms,seq,raw,c1,c2,c3,c4,v1,v2,v3,v4)
-                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                    )?
-                    .execute(params![
-                        self.run,
-                        self.profile,
-                        now(),
-                        frame.seq,
-                        frame.raw,
-                        c1,
-                        c2,
-                        c3,
-                        c4,
-                        v1,
-                        v2,
-                        v3,
-                        v4
-                    ])?;
-            }
-        }
-        Ok(())
-    }
-}
-
-fn mask(active: &[bool]) -> u16 {
-    active.iter().rev().fold(0, |n, b| (n << 1) | u16::from(*b))
 }
 
 pub fn inspect(cfg: &Config, stop: bool) -> Result<()> {
@@ -294,6 +229,14 @@ pub fn inspect(cfg: &Config, stop: bool) -> Result<()> {
         },
     )?;
     println!("Показаний {samples} · блоков счётчиков {counters} · ошибок CRC {crc}");
+    if has_run_field(&db, "foreign_frames")? && has_run_field(&db, "dropped_samples")? {
+        let (foreign, dropped): (i64, i64) = db.query_row(
+            "SELECT foreign_frames,dropped_samples FROM runs WHERE id=?",
+            [run],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        println!("Чужих кадров {foreign} · потеряно показаний при переполнении буфера {dropped}");
+    }
     if let Some(detail) = db
         .query_row(
             "SELECT detail FROM events WHERE run_id=? ORDER BY id DESC LIMIT 1",

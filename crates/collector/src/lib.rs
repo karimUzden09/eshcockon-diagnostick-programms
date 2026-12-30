@@ -6,6 +6,7 @@ mod emulator;
 mod line;
 pub mod measure;
 mod store;
+mod supervisor;
 mod wire;
 
 use cli::Action;
@@ -32,6 +33,7 @@ struct Config {
     interval: Duration,
     timeout: Duration,
     poll: bool,
+    supervise: bool,
     count: Option<u64>,
     fault_every: Option<u64>,
 }
@@ -44,6 +46,7 @@ impl Default for Config {
             interval: Duration::from_secs(1),
             timeout: Duration::ZERO,
             poll: false,
+            supervise: false,
             count: None,
             fault_every: None,
         }
@@ -113,6 +116,10 @@ fn execute(is_emulator: bool) -> Result<()> {
                 cli::COLLECTOR
             }
         );
+        #[cfg(feature = "bench-poll")]
+        if !is_emulator {
+            println!("\n{}", cli::BENCH);
+        }
         return Ok(());
     }
     let (cfg, action) = cli::parse(args.into_iter(), is_emulator)?;
@@ -127,8 +134,11 @@ fn execute(is_emulator: bool) -> Result<()> {
     if is_emulator {
         return emulator::serve(&cfg, &stop);
     }
-    let db = store::Store::start(&cfg)?;
-    let result = line::collect(&cfg, &stop, &db);
+    if cfg.supervise {
+        return supervisor::watch(&cfg, &stop);
+    }
+    let mut db = store::Store::start(&cfg)?;
+    let result = line::collect(&cfg, &stop, &mut db);
     if let Err(e) = &result {
         let _ = db.event("error", &e.to_string());
     }

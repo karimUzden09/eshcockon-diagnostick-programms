@@ -2,8 +2,8 @@
 
 Requires Python 3.10+ with SQLite 3.37+ for STRICT tables.
 
-    cargo build --release --locked -p eshkakon-collector --bins
-    ELES_BIN_DIR=target/release python3 tests/test_collector_pty.py -v
+    cargo build --locked -p eshkakon-collector --bins --features bench-poll --target-dir target/bench
+    ELES_BIN_DIR=target/bench/debug python3 tests/test_collector_pty.py -v
 
 Port paths are private pseudo-terminals or a temporary symlink to one.
 """
@@ -86,9 +86,9 @@ def frame(fd):
     return bytes(data), bytes(wire)
 
 
-def passive_reply(seq, payload):
+def passive_reply(seq, payload, *, to=0x12):
     """Synthetic incoming telemetry only, with the reserved bytes escaped."""
-    data = bytes([0xAA, 0x12, 0x1A, seq, len(payload)]) + payload
+    data = bytes([0xAA, to, 0x1A, seq, len(payload)]) + payload
     data += struct.pack("<H", binascii.crc_hqx(data, 0))
     wire = bytearray(data[:1])
     for byte in data[1:]:
@@ -263,6 +263,41 @@ class CollectorPTY(unittest.TestCase):
         self.assertEqual(db.execute("SELECT DISTINCT kind FROM events ORDER BY kind").fetchall(),
                          [('io',), ('online',), ('open',), ('payload',)])
         self.assertFalse(select.select([port], [], [], 0)[0])
+
+    def test_overflow_edges_extended_block_and_aggregated_foreign_frames(self):
+        port, slave = self.stack.enter_context(virtual_port())
+        worker = self.start("eles-collector", slave, "B", "--db", self.db)
+        # Two hundred foreign packets must not hide a single alarm.
+        os.write(port, passive_reply(0, b"\x01", to=0x23) * 200)
+        for seq, mask in enumerate([1, 1, 3, 2, 0, 0]):
+            raw = struct.pack("<5B12H", 1, 0, 0, 0xFF ^ (mask << 4), 0xFF, *range(12))
+            send_fragments(port, passive_reply(seq, raw))
+        totals = struct.pack("<3B4I", 0x80, 0, 0, 1, 2, 3, 4)
+        extended = totals + bytes(range(6))
+        send_fragments(port, passive_reply(7, totals))
+        send_fragments(port, passive_reply(8, extended))
+        with closing(sqlite3.connect(self.db)) as db:
+            deadline = time.monotonic() + 3
+            while db.execute("SELECT COUNT(*) FROM counters").fetchone()[0] < 2:
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(.02)
+        self.finish(worker, terminate=True)
+        db = self.read_db("passive", "B", slave)
+        self.assertEqual(db.execute("SELECT foreign_frames FROM runs").fetchone(), (200,))
+        self.assertEqual(db.execute("SELECT count(*) FROM events WHERE kind='address'").fetchone(), (1,))
+        self.assertEqual(db.execute("SELECT raw FROM counters ORDER BY id").fetchall(),
+                         [(totals,), (extended,)])
+        self.assertEqual(db.execute("""SELECT seq FROM events WHERE kind='extended'""").fetchall(),
+                         [(8,)])
+        self.assertEqual(db.execute("""
+            SELECT e.kind, e.seq, e.detail FROM events e
+            JOIN samples s ON s.run_id=e.run_id AND s.seq=e.seq AND s.at_ms=e.at_ms
+            WHERE e.kind IN ('overflow_on','overflow_off') ORDER BY e.id""").fetchall(), [
+                ('overflow_on', 0, 'Перелив РЧВ 1000 м³'),
+                ('overflow_on', 2, 'Перелив РЧВ 300 м³'),
+                ('overflow_off', 3, 'Перелив РЧВ 1000 м³ снят'),
+                ('overflow_off', 4, 'Перелив РЧВ 300 м³ снят'),
+            ])
 
 
 if __name__ == "__main__":

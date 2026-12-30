@@ -39,9 +39,9 @@ struct Cycle {
 
 struct Worker<'a> {
     cfg: &'a Config,
-    db: &'a Store,
+    db: &'a mut Store,
     stop: &'a AtomicBool,
-    next_beat: Instant,
+    next_stop_check: Instant,
     input: Decoder,
     seq: u8,
     samples: u64,
@@ -50,12 +50,12 @@ struct Worker<'a> {
 }
 
 impl<'a> Worker<'a> {
-    fn new(cfg: &'a Config, stop: &'a AtomicBool, db: &'a Store) -> Self {
+    fn new(cfg: &'a Config, stop: &'a AtomicBool, db: &'a mut Store) -> Self {
         Self {
             cfg,
             stop,
             db,
-            next_beat: Instant::now(),
+            next_stop_check: Instant::now(),
             input: Decoder::default(),
             seq: 0,
             samples: 0,
@@ -68,9 +68,10 @@ impl<'a> Worker<'a> {
         if self.stop.load(Ordering::Relaxed) {
             return Ok(false);
         }
-        if Instant::now() >= self.next_beat {
-            self.next_beat = Instant::now() + Duration::from_millis(500);
-            if !self.db.heartbeat()? {
+        self.db.tick()?;
+        if Instant::now() >= self.next_stop_check {
+            self.next_stop_check = Instant::now() + Duration::from_millis(500);
+            if !self.db.running()? {
                 self.stop.store(true, Ordering::Relaxed);
                 return Ok(false);
             }
@@ -109,13 +110,13 @@ impl<'a> Worker<'a> {
                 Ok(frame) => frame,
             };
             if (frame.to, frame.from) != (HOST, STATION) {
-                self.db.event("address", "Кадр другой линии или эхо")?;
+                self.db.foreign_frame()?;
                 continue;
             }
             let measurement = match measure::decode(self.cfg.profile, &frame.raw) {
                 Ok(value) => value,
                 Err(reason) => {
-                    self.db.rejected(&frame, &reason)?;
+                    self.db.rejected(frame, reason)?;
                     continue;
                 }
             };
@@ -140,7 +141,7 @@ impl<'a> Worker<'a> {
                     p.got_at = Some(Instant::now());
                 }
             }
-            self.db.record(&frame, measurement)?;
+            self.db.record(frame, measurement)?;
             if main {
                 self.samples += 1;
                 if self.offline {
@@ -186,6 +187,7 @@ impl<'a> Worker<'a> {
             }
             if cycle.instant
                 && cycle.counters
+                && self.db.caught_up()
                 && let Some(send) = ready.take()
             {
                 send();
@@ -224,6 +226,7 @@ impl<'a> Worker<'a> {
     }
 
     // Only the explicit bench mode transmits to a serial port.
+    #[cfg(feature = "bench-poll")]
     fn polling(&mut self, port: &mut dyn SerialPort) -> Result<io::Result<()>> {
         let mut buf = [0; 512];
         while self.more() && self.running()? {
@@ -285,11 +288,14 @@ impl<'a> Worker<'a> {
                         first = false;
                     }
                     let before = self.samples;
+                    #[cfg(feature = "bench-poll")]
                     let result = if self.cfg.poll {
                         self.polling(port.as_mut())?
                     } else {
                         self.passive(port.as_mut())?
                     };
+                    #[cfg(not(feature = "bench-poll"))]
+                    let result = self.passive(port.as_mut())?;
                     if self.samples > before {
                         backoff = 1;
                     }
@@ -346,23 +352,24 @@ fn read(port: &mut dyn SerialPort, buf: &mut [u8]) -> io::Result<usize> {
 pub(crate) fn embedded_demo(
     cfg: &Config,
     stop: &AtomicBool,
-    db: &Store,
+    db: &mut Store,
     ready: impl FnOnce(),
 ) -> Result<()> {
     Worker::new(cfg, stop, db).demo(ready)
 }
 
-pub(crate) fn collect(cfg: &Config, stop: &AtomicBool, db: &Store) -> Result<u64> {
+pub(crate) fn collect(cfg: &Config, stop: &AtomicBool, db: &mut Store) -> Result<u64> {
     let mut worker = Worker::new(cfg, stop, db);
     match &cfg.port {
         None => {
-            crate::ready(cfg, db.run, "эмулятор");
+            crate::ready(cfg, worker.db.run, "эмулятор");
             worker.demo(|| {})?;
         }
         Some(name) => worker.serial(name)?,
     }
-    if cfg.count.is_some() && worker.samples == 0 && !stop.load(Ordering::Relaxed) {
+    let saved = worker.samples - worker.db.dropped_samples();
+    if cfg.count.is_some() && saved == 0 && !stop.load(Ordering::Relaxed) {
         return Err("Не получено ни одного показания. Проверьте журнал events".into());
     }
-    Ok(worker.samples)
+    Ok(saved)
 }

@@ -19,6 +19,8 @@ CREATE TABLE runs(
     calibration TEXT NOT NULL,
     interval_ms INTEGER NOT NULL,
     timeout_ms INTEGER NOT NULL,
+    foreign_frames INTEGER NOT NULL DEFAULT 0,
+    dropped_samples INTEGER NOT NULL DEFAULT 0,
     UNIQUE(id,profile)
 ) STRICT;
 
@@ -64,6 +66,7 @@ CREATE TABLE events(
     FOREIGN KEY(run_id,profile) REFERENCES runs(id,profile)
 ) STRICT;
 CREATE INDEX events_run ON events(run_id,id);
+CREATE INDEX events_run_kind ON events(run_id,kind,id);
 
 CREATE VIEW readings AS
 SELECT s.*, strftime('%Y-%m-%dT%H:%M:%fZ',s.at_ms/1000.,'unixepoch') AS utc,

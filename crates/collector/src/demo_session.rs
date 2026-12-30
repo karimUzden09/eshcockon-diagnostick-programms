@@ -88,11 +88,11 @@ fn run(
     stop: &AtomicBool,
     ready: &mpsc::Sender<()>,
 ) -> Result<()> {
-    let db = reserved.start(cfg)?;
+    let mut db = reserved.start(cfg)?;
     let result = db
         .event("start", "Запущен сбор данных с эмулятора ЭЛЕС-320")
         .and_then(|()| {
-            line::embedded_demo(cfg, stop, &db, || {
+            line::embedded_demo(cfg, stop, &mut db, || {
                 let _ = ready.send(());
             })
         })
@@ -100,7 +100,7 @@ fn run(
     if let Err(e) = &result {
         let _ = db.event("error", &e.to_string());
     }
-    db.finish(result.is_ok())?;
+    db.finish_with_timeout(result.is_ok(), Duration::from_millis(500))?;
     result
 }
 
@@ -202,7 +202,7 @@ mod tests {
     #[test]
     fn occupied_b_prevents_creating_a_and_keeps_other_collector_running() {
         let tmp = Scratch::new("other");
-        let existing = Store::start(&Config {
+        let mut existing = Store::start(&Config {
             profile: Source::B,
             db: tmp.path(),
             ..Config::default()
@@ -211,7 +211,7 @@ mod tests {
         assert!(DemoSession::start(&tmp.path()).is_err());
         let db = Connection::open(tmp.path()).unwrap();
         assert_eq!(count(&db, "SELECT count(*) FROM runs"), 1);
-        assert!(existing.heartbeat().unwrap());
+        assert!(existing.running().unwrap());
         existing.finish(true).unwrap();
     }
 
@@ -228,7 +228,7 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
         }
         assert!(session.error().unwrap().contains('A'));
-        let replacement = Store::start(&Config {
+        let mut replacement = Store::start(&Config {
             profile: Source::A,
             db: tmp.path(),
             ..Config::default()
@@ -239,7 +239,7 @@ mod tests {
             count(&db, "SELECT count(*) FROM runs WHERE state='stopped'"),
             2
         );
-        assert!(replacement.heartbeat().unwrap());
+        assert!(replacement.running().unwrap());
         replacement.finish(true).unwrap();
     }
 
