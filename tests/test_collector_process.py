@@ -2,6 +2,7 @@
 from contextlib import closing
 from pathlib import Path
 import os
+import signal
 import sqlite3
 import subprocess
 import tempfile
@@ -135,6 +136,33 @@ class CollectorProcess(unittest.TestCase):
                     parent.wait(timeout=5)
         self.assertEqual(self.query("SELECT state FROM runs ORDER BY id"), [('error',), ('stopped',)])
         self.assertEqual(self.query("SELECT count(*) FROM events WHERE kind='error'"), [(1,)])
+
+    def test_supervisor_waits_for_a_busy_database(self):
+        # Hold the lock for longer than a new worker waits when opening the
+        # database. The replacement must start once the lock is released.
+        with subprocess.Popen([self.app, '--db', self.db, '--demo', '--supervise',
+                               '--interval-ms', '50'], stdout=subprocess.DEVNULL,
+                              stderr=subprocess.PIPE) as parent:
+            try:
+                self.assertIn(b'READY', parent.stderr.readline())
+                self.wait_for('SELECT count(*)>0 FROM samples', [(1,)])
+                (worker,), = self.query('SELECT pid FROM runs')
+                with closing(sqlite3.connect(self.db)) as other:
+                    other.execute('BEGIN IMMEDIATE')
+                    # On Windows any other signal also terminates the process.
+                    os.kill(worker, getattr(signal, 'SIGKILL', signal.SIGTERM))
+                    time.sleep(7)
+                    self.assertIsNone(parent.poll())
+                    other.rollback()
+                self.wait_for("SELECT count(*)>0 FROM samples WHERE run_id=2", [(1,)])
+                self.cli('--stop')
+                self.assertEqual(parent.wait(timeout=5), 0, parent.stderr.read())
+            finally:
+                if parent.poll() is None:
+                    self.cli('--stop')
+                    parent.wait(timeout=5)
+        self.assertEqual(self.query('SELECT state FROM runs ORDER BY id'),
+                         [('interrupted',), ('stopped',)])
 
     def test_write_lock_longer_than_sqlite_default_preserves_sample_times(self):
         # A second writer blocks both the heartbeat and samples for longer

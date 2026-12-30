@@ -9,6 +9,9 @@ use std::time::{Duration, Instant};
 
 const CAPACITY: usize = 1024;
 const HEARTBEAT: Duration = Duration::from_secs(2);
+/// The unknown tail may contain a live reading. Its bytes are always kept in
+/// counters.raw, so the journal needs only an occasional note of a change.
+const TAIL_NOTE_MS: i64 = 10 * 60_000;
 
 enum Row {
     Measurement(Frame, Box<Measurement>),
@@ -28,11 +31,41 @@ struct Retry {
     lost_events: u64,
 }
 
+/// What the journal already says about the inputs and the undeciphered tail.
+#[derive(Clone, Copy, Default)]
+struct Noted {
+    overflow: [bool; 2],
+    tail: Option<[u8; 6]>,
+    tail_at: Option<i64>,
+}
+
+impl Noted {
+    /// True for the first extended block and for later changes, but not more
+    /// often than TAIL_NOTE_MS. A plain block makes the next tail new again.
+    fn new_tail(&mut self, at: i64, raw: &[u8]) -> bool {
+        let tail = raw.get(19..25).and_then(|b| b.try_into().ok());
+        if tail.is_none() {
+            self.tail = None;
+            return false;
+        }
+        // abs() also covers a PC clock that was set back.
+        let due = self
+            .tail_at
+            .is_none_or(|t| at.saturating_sub(t).saturating_abs() >= TAIL_NOTE_MS);
+        if tail == self.tail || !due {
+            return false;
+        }
+        self.tail = tail;
+        self.tail_at = Some(at);
+        true
+    }
+}
+
 pub(super) struct Writer {
     pending: VecDeque<(i64, Row)>,
     retry: Option<Retry>,
     next_beat: Instant,
-    overflow: [bool; 2],
+    noted: Noted,
     foreign_frames: u64,
     first_foreign: Option<i64>,
     dropped_samples: u64,
@@ -44,7 +77,7 @@ impl Default for Writer {
             pending: VecDeque::new(),
             retry: None,
             next_beat: Instant::now() + HEARTBEAT,
-            overflow: [false; 2],
+            noted: Noted::default(),
             foreign_frames: 0,
             first_foreign: None,
             dropped_samples: 0,
@@ -52,7 +85,7 @@ impl Default for Writer {
     }
 }
 
-fn busy(e: &Error) -> bool {
+pub(crate) fn busy(e: &Error) -> bool {
     matches!(
         e.sqlite_error_code(),
         Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)
@@ -186,16 +219,16 @@ impl Store {
             run: self.run,
             profile: &self.profile,
         };
-        // Update the edge detector only after the entire batch has committed.
+        // Update the edge detectors only after the entire batch has committed.
         // A rolled-back commit must replay the same transitions.
-        let mut overflow = w.overflow;
+        let mut noted = w.noted;
         if let Some(at) = w.first_foreign {
             sink.event(at, "address", "Кадр другой линии или эхо", None, None)?;
         }
         for (at, row) in &w.pending {
             match row {
                 Row::Measurement(frame, measurement) => {
-                    sink.record(*at, frame, **measurement, &mut overflow)?;
+                    sink.record(*at, frame, **measurement, &mut noted)?;
                 }
                 Row::Event {
                     kind,
@@ -240,7 +273,7 @@ impl Store {
         if beat {
             w.next_beat = Instant::now() + HEARTBEAT;
         }
-        w.overflow = overflow;
+        w.noted = noted;
         w.pending.clear();
         w.first_foreign = None;
         w.retry = None;
@@ -300,7 +333,7 @@ impl Sink<'_> {
         at: i64,
         frame: &Frame,
         measurement: Measurement,
-        overflow: &mut [bool; 2],
+        noted: &mut Noted,
     ) -> rusqlite::Result<()> {
         match measurement {
             Measurement::Instant(v) => {
@@ -335,7 +368,7 @@ impl Sink<'_> {
                         mask(&v.overflow)
                     ])?;
                 for (i, volume) in [1000, 300].into_iter().enumerate() {
-                    if v.overflow[i] == overflow[i] {
+                    if v.overflow[i] == noted.overflow[i] {
                         continue;
                     }
                     let (kind, suffix) = if v.overflow[i] {
@@ -346,7 +379,7 @@ impl Sink<'_> {
                     let detail = format!("Перелив РЧВ {volume} м³{suffix}");
                     self.event(at, kind, &detail, Some(frame.seq), None)?;
                 }
-                *overflow = v.overflow;
+                noted.overflow = v.overflow;
             }
             Measurement::Counters(v) => {
                 let [c1, c2, c3, c4] = v.raw;
@@ -371,7 +404,7 @@ impl Sink<'_> {
                         v3,
                         v4
                     ])?;
-                if frame.raw.len() == 25 {
+                if noted.new_tail(at, &frame.raw) {
                     self.event(
                         at,
                         "extended",
@@ -528,6 +561,62 @@ mod tests {
                 scalar(&other, "SELECT COUNT(*) FROM runs WHERE state='stopped'"),
                 1
             );
+        });
+    }
+
+    #[test]
+    fn repeated_extended_blocks_cannot_flood_the_journal() {
+        let block = |tail: u8| {
+            let mut raw = vec![0; 25];
+            raw[0] = 0x80;
+            raw[24] = tail;
+            raw
+        };
+        let plain = &block(0)[..19];
+        let mut noted = Noted::default();
+        assert!(!noted.new_tail(0, plain));
+        assert!(noted.new_tail(0, &block(1)));
+        assert!(!noted.new_tail(20_000, &block(1)));
+        // The same bytes are not news, however long they persist.
+        assert!(!noted.new_tail(5 * TAIL_NOTE_MS, &block(1)));
+        assert!(noted.new_tail(5 * TAIL_NOTE_MS, &block(2)));
+        // A tail that differs in every block is still limited, never lost.
+        let start = 5 * TAIL_NOTE_MS;
+        let notes = (1..=90)
+            .filter(|i| noted.new_tail(start + i * 20_000, &block(*i as u8 + 2)))
+            .count();
+        assert_eq!(notes, 3);
+        // The same tail after plain blocks is a new occurrence.
+        let at = start + 10 * TAIL_NOTE_MS;
+        assert!(noted.new_tail(at, &block(7)));
+        assert!(!noted.new_tail(at + TAIL_NOTE_MS, plain));
+        assert!(noted.new_tail(at + TAIL_NOTE_MS, &block(7)));
+        assert!(noted.new_tail(at - 5 * TAIL_NOTE_MS, &block(8)));
+    }
+
+    #[test]
+    fn extended_event_is_stored_once_while_every_tail_is_kept() {
+        scratch("extended", |cfg| {
+            let mut store = Store::start(cfg).unwrap();
+            let mut raw = vec![0; 25];
+            raw[0] = 0x80;
+            let counters = measure::decode(cfg.profile, &raw).unwrap();
+            for i in 0..200_u8 {
+                raw[24] = i;
+                store
+                    .record(Frame::reply(i, raw.clone()), counters)
+                    .unwrap();
+            }
+            let count = |sql| scalar(&store.db, sql);
+            assert_eq!(
+                count("SELECT count(*) FROM events WHERE kind='extended'"),
+                1
+            );
+            assert_eq!(
+                count("SELECT count(DISTINCT substr(raw,20)) FROM counters"),
+                200
+            );
+            store.finish(true).unwrap();
         });
     }
 }

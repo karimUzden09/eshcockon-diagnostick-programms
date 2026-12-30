@@ -1,4 +1,5 @@
 mod writer;
+pub(crate) use writer::busy;
 
 use crate::{Config, Result};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
