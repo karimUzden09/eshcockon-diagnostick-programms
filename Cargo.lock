@@ -693,6 +693,7 @@ dependencies = [
  "eshkakon-telemetry",
  "rusqlite",
  "serialport",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

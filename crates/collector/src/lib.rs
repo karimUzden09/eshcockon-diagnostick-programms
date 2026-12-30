@@ -77,6 +77,35 @@ fn ready(cfg: &Config, run: i64, message: &str) {
     );
 }
 
+// CreateProcess inherits open handles even when the child is assigned new
+// stdio. Keeping a copy of the launcher's output pipe would make a caller
+// capturing READY wait for EOF until the *worker* stops. This launcher
+// spawns only one child and exits immediately after the handshake.
+#[cfg(windows)]
+fn detach_redirections() -> io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::{
+        Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation},
+        Storage::FileSystem::{FILE_TYPE_DISK, FILE_TYPE_PIPE, GetFileType},
+    };
+    for handle in [
+        io::stdin().as_raw_handle(),
+        io::stdout().as_raw_handle(),
+        io::stderr().as_raw_handle(),
+    ] {
+        // SAFETY: the single-threaded launcher owns its standard streams
+        // until exit. Only modify the inheritance bit, never close a handle.
+        unsafe {
+            if matches!(GetFileType(handle), FILE_TYPE_PIPE | FILE_TYPE_DISK)
+                && SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+        }
+    }
+    Ok(())
+}
+
 fn background() -> Result<()> {
     let mut cmd = Command::new(env::current_exe()?);
     cmd.args(env::args_os().skip(1).filter(|s| s != "--background"))
@@ -91,6 +120,7 @@ fn background() -> Result<()> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
+        detach_redirections()?;
         cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
     }
     let mut child = cmd.spawn()?;

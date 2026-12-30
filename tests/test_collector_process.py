@@ -72,9 +72,11 @@ class CollectorProcess(unittest.TestCase):
         profiles = []
         try:
             for profile in 'AB':
-                self.cli('--profile', profile, '--demo', '--background', '--interval-ms', '50',
-                         '--count', '200')
+                # Captured pipes must reach EOF while the worker is still running.
+                output = self.cli('--profile', profile, '--demo', '--background',
+                                  '--interval-ms', '50', '--count', '200')
                 profiles.append(profile)
+                self.assertTrue(output.startswith('READY'), output)
             self.wait_for('SELECT count(DISTINCT profile) FROM samples', [(2,)])
             self.assertIn('running', self.cli('--status'))
             self.cli('--demo', '--background', '--count', '2', success=False)
