@@ -65,7 +65,7 @@ ELES_BIN_DIR="$PWD/target/bench/debug" READER_BIN="$PWD/target/bench/debug/com_p
   python3 -m unittest discover -s tests -v
 ```
 
-Одна дополнительная проверка калибровок требует локальных копий `A/DOM2000.pri` и `B/DOM2000.pri` в папке `DOM2000_FIXTURES`. Она исключена из обычного прогона. Для неё предусмотрен запуск `cargo test --locked -p eshkakon-collector --lib scales_match_supplied_object_two_pri_files -- --ignored`.
+Две дополнительные проверки калибровок требуют локальных копий `A/DOM2000.pri` и `B/DOM2000.pri` в папке `DOM2000_FIXTURES`. Они исключены из обычного прогона. Для них предусмотрен запуск `cargo test --locked -p eshkakon-collector --lib measure -- --ignored`.
 
 ## Что проверяем дальше
 

@@ -234,7 +234,7 @@ class CollectorPTY(unittest.TestCase):
                          [(0xAA, "B", totals, 0, 3_000_000_000)])
         d3, d5, v3, v4 = db.execute(
             "SELECT d3,d5,v3,v4 FROM samples JOIN counters USING(seq,profile)").fetchone()
-        self.assertAlmostEqual(d3, 102 * 13 * 2500 / (150 * 16 * 65535) - 13 / 4 + 1148.02)
+        self.assertAlmostEqual(d3, 102 * 13 * 2500 / (150 * 20 * 65535) - 13 / 5 + 1148.02)
         self.assertAlmostEqual(d5, 104 * 50 * 2500 / (95 * 16 * 65535) - 50 / 4 - 50)
         self.assertEqual((v3, v4), (0, 3_500_000))
 
