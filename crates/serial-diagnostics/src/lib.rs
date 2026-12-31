@@ -3,12 +3,14 @@ use serde::{Deserialize, Serialize};
 
 mod analyze;
 mod archive;
+mod backup;
 mod counters;
 mod live;
 mod readings;
 
 pub use analyze::{Analysis, Record, Status, StreamAnalyzer, analyze, demo};
 pub use archive::{load, save};
+pub use backup::Backup;
 pub use counters::{Hour, Series, Unit, amount};
 pub use live::LiveDemo;
 pub use readings::{Explanation, Field, explain};

@@ -1,5 +1,6 @@
 //! Input is always opt-in. Opening a recording or a demo never enumerates ports.
-use super::{App, Data, Mode, Msg, blocking, live::Feed};
+use super::{App, Data, Mode, Msg, blocking, keep::Recorded, live::Feed};
+use com_port_reader::Outputs;
 use iced::Task;
 use serial_diagnostics::{Chunk, Origin, Settings};
 use std::sync::{
@@ -7,7 +8,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
     mpsc,
 };
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone)]
 pub enum Action {
@@ -16,6 +17,8 @@ pub enum Action {
     Select(String),
     Seconds(u64),
     Confirm(bool),
+    Dtr(bool),
+    Rts(bool),
     Start,
     Tick,
     Stop,
@@ -29,6 +32,8 @@ pub struct Form {
     pub port: Option<String>,
     pub seconds: u64,
     pub confirmed: bool,
+    /// Off by default. RTS may enable the transmitter of an RS-485 adapter.
+    pub outputs: Outputs,
     pub started: Option<Instant>,
     pub status: Option<String>,
     pub loading: bool,
@@ -114,6 +119,7 @@ impl Form {
                 ports: vec![],
                 port: None,
                 confirmed: false,
+                outputs: Outputs::default(),
                 started: None,
                 preview: None,
                 incoming: None,
@@ -160,11 +166,15 @@ impl Form {
             }
             Action::Seconds(seconds) => form.seconds = seconds,
             Action::Confirm(confirm) => form.confirmed = confirm,
+            Action::Dtr(on) => form.outputs.dtr = on,
+            Action::Rts(on) => form.outputs.rts = on,
             Action::Start if form.ready() => {
                 let Some(port) = form.port.clone() else {
                     return Task::none();
                 };
                 let seconds = form.seconds;
+                let outputs = form.outputs;
+                let folder = app.backups.clone();
                 let cancel = Arc::clone(&form.stop);
                 let (tx, rx) = mpsc::channel();
                 let mut settings = Settings::new(Origin::Serial);
@@ -177,18 +187,29 @@ impl Form {
                 app.reset_view();
                 return Task::perform(
                     blocking(move || {
-                        let capture = com_port_reader::record_with_preview(
+                        let backup = folder.map(|folder| {
+                            // An error here appears in the notes of the session.
+                            let _ = std::fs::create_dir_all(&folder);
+                            let now = SystemTime::now()
+                                .duration_since(UNIX_EPOCH)
+                                .unwrap_or_default();
+                            folder.join(format!("recording-{:013}.part", now.as_millis()))
+                        });
+                        let capture = com_port_reader::record(
                             std::path::Path::new(&port),
                             seconds,
+                            outputs,
+                            backup.as_deref(),
                             &cancel,
                             |c| {
                                 let _ = tx.send(c.clone());
                             },
                         )?;
-                        Ok((
-                            Data::from_session(port, capture.session)?,
-                            capture.interrupted,
-                        ))
+                        Ok(Recorded {
+                            data: Data::recorded(port, capture.session),
+                            interrupted: capture.interrupted,
+                            backup: capture.backup.map(Arc::new),
+                        })
                     }),
                     Msg::Captured,
                 );

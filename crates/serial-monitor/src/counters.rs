@@ -112,7 +112,7 @@ impl App {
         let rows = self.rows();
         let start = selected / rows * rows;
         let end = (start + rows).min(s.hours.len());
-        let (when, size) = if self.compact() { (143, 12) } else { (172, 13) };
+        let (when, size) = if self.compact() { (150, 12) } else { (180, 13) };
         let mut head = row![txt("Час", 12, MUTED).width(when)].spacing(6);
         for i in 1..=4 {
             head = head.push(txt(format!("R{i}, м³"), 12, MUTED).width(Fill));
@@ -126,8 +126,13 @@ impl App {
                 .style(|_| container::Style::default().background(DIM))
         ];
         for (i, hour) in s.hours.iter().enumerate().take(end).skip(start) {
+            let (label, ink) = if hour.again {
+                (format!("{}*", hour.label()), GOLD)
+            } else {
+                (hour.label(), INK)
+            };
             let mut cells = row![
-                mono(hour.label(), size, INK)
+                mono(label, size, ink)
                     .width(when)
                     .wrapping(widget::text::Wrapping::None)
             ]
@@ -221,16 +226,20 @@ impl App {
         ]
         .spacing(9);
         for i in 0..4 {
-            let mut facts = row![
+            let facts = row![
                 txt("Прирост", 13, MUTED),
                 bold(format!("{} м³", amount(s.total[i], s.places())), 14, RX),
                 space().width(Fill)
             ]
             .spacing(8)
             .align_y(Center);
-            if s.resets[i] > 0 {
-                facts = facts.push(bold(format!("Сбросов {}", s.resets[i]), 13, BAD));
-            }
+            let faults = (s.resets[i] + s.jumps[i] > 0).then(|| {
+                bold(
+                    format!("Сбросов {}   ·   Скачков {}", s.resets[i], s.jumps[i]),
+                    13,
+                    BAD,
+                )
+            });
             body = body.push(
                 column![
                     bold(format!("R{}   {}", i + 1, short(&s.names[i], 24)), 14, INK),
@@ -241,15 +250,39 @@ impl App {
                     ),
                     facts
                 ]
+                .push(faults)
                 .spacing(3),
             );
         }
         body = body.push(line());
-        if let Some(hour) = s.hours.get(selected)
-            && hour.volumes.contains(&None)
-        {
+        let hour = s.hours.get(selected);
+        if hour.is_some_and(|h| h.volumes.contains(&None)) {
             body = body.push(txt(
-                "Прочерк в этом часе: нет показаний у границы часа или счётчик уменьшился.",
+                "Прочерк в этом часе: нет показаний у границы часа, счётчик уменьшился или вырос быстрее возможного.",
+                13,
+                GOLD,
+            ));
+        }
+        if hour.is_some_and(|h| h.again) {
+            body = body.push(txt(
+                "* Такой час уже есть выше: часы переводили назад. Сверьте обе строки с журналом.",
+                13,
+                GOLD,
+            ));
+        }
+        if s.resets.iter().chain(&s.jumps).any(|n| *n > 0) {
+            body = body.push(txt(
+                "Прирост посчитан без сбросов и скачков, поэтому может быть меньше настоящего.",
+                13,
+                GOLD,
+            ));
+        }
+        if s.repeated > 0 {
+            body = body.push(txt(
+                format!(
+                    "Журналы пересекаются. Повторных записей пропущено: {}",
+                    s.repeated
+                ),
                 13,
                 GOLD,
             ));
@@ -273,6 +306,10 @@ impl App {
             ));
         }
         body = body.push(txt(note, 13, MUTED)).push(txt(
+            "Час считается по последним показаниям перед его началом и концом, не старше 5 минут. Если опрос прерывался, час выходит длиннее или короче на эти минуты.",
+            13,
+            MUTED,
+        )).push(txt(
             "Время местное, по часам того компьютера. Сравнивайте с часовой ведомостью за тот же день.",
             13,
             MUTED,

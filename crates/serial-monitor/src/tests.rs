@@ -114,6 +114,23 @@ fn ports(app: &mut App, ports: &[&str]) {
     );
 }
 
+fn captured(data: Arc<Data>, interrupted: Option<&str>) -> Msg {
+    Msg::Captured(Ok(keep::Recorded {
+        data,
+        interrupted: interrupted.map(Into::into),
+        backup: None,
+    }))
+}
+
+/// The capture form with a chosen port, without executing any I/O task.
+fn ready_to_record(app: &mut App) {
+    use input::Action::*;
+    send(app, Msg::Mode(Mode::Capture));
+    ports(app, &["COM8"]);
+    send(app, Msg::Input(Select("COM8".into())));
+    send(app, Msg::Input(Confirm(true)));
+}
+
 #[test]
 fn dedicated_input_requires_explicit_confirmation_without_opening_a_port() {
     use input::Action;
@@ -128,7 +145,14 @@ fn dedicated_input_requires_explicit_confirmation_without_opening_a_port() {
     assert!(app.input.as_ref().unwrap().ready());
     send(&mut app, Msg::Input(Action::Select("COM8".into())));
     assert!(!app.input.as_ref().unwrap().ready());
+    // RTS may enable a transmitter, so both outputs need an explicit choice.
+    let outputs = app.input.as_ref().unwrap().outputs;
+    assert!(!outputs.dtr && !outputs.rts);
     render(&app, "input");
+    send(&mut app, Msg::Input(Action::Rts(true)));
+    assert!(app.input.as_ref().unwrap().outputs.rts);
+    send(&mut app, Msg::Resize(START));
+    render(&app, "input-rts");
     send(&mut app, Msg::Mode(Mode::Demo));
     assert!(app.input.is_none());
 }
@@ -136,7 +160,7 @@ fn dedicated_input_requires_explicit_confirmation_without_opening_a_port() {
 #[test]
 fn live_start_pause_step_fault_reset_and_reopen_exact_packets() {
     use live::Action::*;
-    let (mut app, _) = App::start(None);
+    let (mut app, _) = App::start(None, None);
     assert_eq!(app.mode, Mode::Demo);
     assert!(app.demo.playing && app.input.is_none());
     assert_eq!(app.matches.len(), 1);
@@ -209,7 +233,7 @@ fn live_start_pause_step_fault_reset_and_reopen_exact_packets() {
 #[test]
 fn passive_preview_joins_reads_keeps_recording_while_pinned_and_finishes_in_analysis() {
     use input::Action::*;
-    let (mut app, _) = App::start(None);
+    let (mut app, _) = App::start(None, None);
     send(&mut app, Msg::Mode(Mode::Capture));
     ports(&mut app, &["COM8"]);
     send(&mut app, Msg::Input(Select("COM8".into())));
@@ -265,7 +289,7 @@ fn passive_preview_joins_reads_keeps_recording_while_pinned_and_finishes_in_anal
         app.current().unwrap().analysis.summary(),
         data.analysis.summary()
     );
-    send(&mut app, Msg::Captured(Ok((data, None))));
+    send(&mut app, captured(data, None));
     assert_eq!(app.mode, Mode::Analyze);
     assert!(app.busy.is_some());
     send(&mut app, Msg::Saved(Ok(None)));
@@ -275,7 +299,7 @@ fn passive_preview_joins_reads_keeps_recording_while_pinned_and_finishes_in_anal
 
 #[test]
 fn canceled_browse_and_stale_port_lookup_do_not_break_setup() {
-    let (mut app, _) = App::start(None);
+    let (mut app, _) = App::start(None, None);
     send(&mut app, Msg::Mode(Mode::Capture));
     let token = app.input.as_ref().unwrap().stop.clone();
     send(&mut app, Msg::Browse);
@@ -300,10 +324,7 @@ fn interrupted_session_stays_available_for_export_with_warning() {
         serial_diagnostics::demo('B', 1, None).unwrap(),
     )
     .unwrap();
-    send(
-        &mut app,
-        Msg::Captured(Ok((data, Some("Соединение прервано".into())))),
-    );
+    send(&mut app, captured(data, Some("Соединение прервано")));
     assert_eq!(app.mode, Mode::Analyze);
     assert!(app.notice.as_ref().unwrap().is_err());
     assert_eq!(app.current().unwrap().analysis.rx, 2);
@@ -364,10 +385,190 @@ fn journal_with_counters_only_opens_on_hourly_volumes() {
     serial_diagnostics::save(&zip, &data.session, &data.analysis.summary()).unwrap();
     let again = Data::read(zip).unwrap();
     assert_eq!(again.analysis, data.analysis);
+    // Damaged readings and a clock set back are visible, not hidden in a sum.
+    let row = |at: &str, v: u64| format!("1.03.2025 {at}  (Эшкакон) ОТЛАДКА! = ({v})(0)(0)(0)\r\n");
+    let text = row("10:00:00", 1_000_000)
+        + &row("11:00:00", 1_060_000)
+        + &row("11:30:00", 0)
+        + &row("11:30:20", 1_090_000)
+        + &row("10:00:00", 1_100_000)
+        + &row("11:00:00", 1_160_000)
+        + &row("12:00:00", 1_220_000);
+    let odd = dir.path().join("Март_2026.txt");
+    std::fs::write(&odd, text).unwrap();
+    send(&mut app, Msg::Loaded(Ok(Some(Data::read(odd).unwrap()))));
+    let s = &app.current().unwrap().analysis.counters[0];
+    assert_eq!((s.resets[0], s.jumps[0], s.clock_steps), (1, 1, 1));
+    assert!(s.hours.iter().any(|h| h.again));
+    send(&mut app, Msg::Move(2));
+    render(&app, "counters-odd-compact");
+    send(&mut app, Msg::Resize(START));
+    render(&app, "counters-odd");
     // A recording without counters returns to packets.
     let demo = serial_diagnostics::demo('A', 1, None).unwrap();
     let demo = Data::from_session("Демо".into(), demo).unwrap();
     send(&mut app, Msg::Loaded(Ok(Some(demo))));
     assert!(app.sheet.is_none());
     assert_eq!(app.matches.len(), 3);
+}
+
+/// A finished recording with its copy on the disk, as the worker returns it.
+fn recorded(folder: &std::path::Path, name: &str) -> (Msg, PathBuf) {
+    let mut session = serial_diagnostics::demo('A', 2, None).unwrap();
+    session.settings = serial_diagnostics::Settings::new(Origin::Serial);
+    session.settings.port = Some(name.into());
+    let path = folder.join(format!("recording-{name}.part"));
+    let mut backup = serial_diagnostics::Backup::create(&path, &session.settings).unwrap();
+    for chunk in &session.chunks {
+        backup.append(chunk).unwrap();
+    }
+    let recorded = keep::Recorded {
+        data: Data::recorded(name.into(), session),
+        interrupted: None,
+        backup: Some(Arc::new(backup)),
+    };
+    (Msg::Captured(Ok(recorded)), path)
+}
+
+#[test]
+fn an_unsaved_recording_is_replaced_only_after_a_decision() {
+    use keep::Answer::*;
+    let dir = tempfile::tempdir().unwrap();
+    let demo = || {
+        let demo = serial_diagnostics::demo('B', 1, None).unwrap();
+        Data::from_session("Другой файл".into(), demo).unwrap()
+    };
+    let mut app = App::default();
+    let (msg, copy) = recorded(dir.path(), "COM1");
+    send(&mut app, msg);
+    assert!(app.busy.is_some(), "The save dialog opens at once");
+    send(&mut app, Msg::Saved(Ok(None)));
+    assert!(app.unsaved_here() && app.ask.is_none());
+    render(&app, "unsaved");
+    send(&mut app, Msg::Resize(MIN));
+    render(&app, "unsaved-compact");
+    send(&mut app, Msg::Resize(START));
+    // Neither a dropped file nor the open dialog may replace the recording.
+    for msg in [Msg::Load("other.zip".into()), Msg::Browse] {
+        send(&mut app, msg);
+        assert!(app.ask.is_some() && app.busy.is_none());
+        send(&mut app, Msg::Mode(Mode::Demo));
+        assert_eq!(app.mode, Mode::Analyze);
+        send(&mut app, Msg::Clear);
+        assert!(app.ask.is_none() && app.unsaved_here());
+    }
+    // Nor a new recording. Its form stays as it was.
+    ready_to_record(&mut app);
+    send(&mut app, Msg::Input(input::Action::Start));
+    assert!(app.ask.is_some() && !app.capturing());
+    send(&mut app, Msg::Answer(Cancel));
+    assert!(app.input.as_ref().unwrap().ready());
+    send(&mut app, Msg::Mode(Mode::Analyze));
+
+    // A failed export keeps everything.
+    send(&mut app, Msg::Load("other.zip".into()));
+    render(&app, "question");
+    send(&mut app, Msg::Answer(Save));
+    assert!(app.busy.is_some());
+    send(&mut app, Msg::Saved(Err("Нет места".into())));
+    assert!(app.notice.as_ref().unwrap().is_err() && app.ask.is_none());
+    assert!(app.unsaved_here() && copy.exists());
+    // Exporting the demo does not count as saving the recording.
+    send(&mut app, Msg::Mode(Mode::Demo));
+    send(&mut app, Msg::Export);
+    send(&mut app, Msg::Saved(Ok(Some("demo.zip".into()))));
+    assert!(app.unsaved.is_some() && copy.exists());
+
+    // After a successful export the waiting action goes on.
+    send(&mut app, Msg::Load("other.zip".into()));
+    send(&mut app, Msg::Answer(Save));
+    send(&mut app, Msg::Saved(Ok(Some("COM1.zip".into()))));
+    assert!(app.unsaved.is_none() && app.ask.is_none() && !copy.exists());
+    assert_eq!(app.busy, Some("Анализ записи…"));
+    send(&mut app, Msg::Loaded(Ok(Some(demo()))));
+    assert_eq!(app.data.as_ref().unwrap().name, "Другой файл");
+
+    // Giving up is explicit and removes the copy as well.
+    let (msg, copy) = recorded(dir.path(), "COM2");
+    send(&mut app, msg);
+    send(&mut app, Msg::Saved(Ok(None)));
+    send(&mut app, Msg::Load("other.zip".into()));
+    send(&mut app, Msg::Answer(Discard));
+    assert!(app.busy.is_some() && app.unsaved.is_none() && !copy.exists());
+}
+
+#[test]
+fn closing_stops_the_recording_first_and_then_asks() {
+    let exits = |app: &mut App| app.update(Msg::Close).units() > 0;
+    let mut app = App::default();
+    assert!(exits(&mut app), "Nothing to lose");
+
+    ready_to_record(&mut app);
+    send(&mut app, Msg::Input(input::Action::Start));
+    assert!(app.capturing());
+    // Closed before any data arrived. The port is released, then the app exits.
+    assert!(!exits(&mut app));
+    assert!(app.input.as_ref().unwrap().stopping() && app.capturing());
+    assert!(
+        !exits(&mut app),
+        "An impatient second click must not cut the stop"
+    );
+    let task = app.update(Msg::Captured(Err("Нет принятых байтов".into())));
+    assert!(task.units() > 0);
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = App::default();
+    ready_to_record(&mut app);
+    send(&mut app, Msg::Input(input::Action::Start));
+    assert!(!exits(&mut app));
+    let (msg, copy) = recorded(dir.path(), "COM8");
+    send(&mut app, msg);
+    assert!(app.busy.is_none() && matches!(app.ask.as_deref(), Some(Msg::Close)));
+    render(&app, "question-close");
+    // Closed once more while the save dialog is open, then the dialog is cancelled.
+    send(&mut app, Msg::Answer(keep::Answer::Save));
+    assert!(!exits(&mut app));
+    send(&mut app, Msg::Saved(Ok(None)));
+    assert!(app.ask.is_some() && copy.exists());
+    send(&mut app, Msg::Answer(keep::Answer::Save));
+    let task = app.update(Msg::Saved(Ok(Some("COM8.zip".into()))));
+    assert!(task.units() > 0 && !copy.exists());
+}
+
+#[test]
+fn a_recording_left_by_a_crash_is_offered_at_the_next_start() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(keep::recover(&dir.path().join("missing")).is_none());
+    let (msg, copy) = recorded(dir.path(), "COM5");
+    assert!(keep::recover(dir.path()).is_none(), "Still in use");
+    let Msg::Captured(Ok(original)) = msg else {
+        unreachable!()
+    };
+    let chunks = original.data.session.chunks.clone();
+    drop(original);
+    // An empty newer copy and a damaged one do not hide it.
+    let empty = dir.path().join("recording-Z.part");
+    let settings = serial_diagnostics::Settings::new(Origin::Serial);
+    drop(serial_diagnostics::Backup::create(&empty, &settings).unwrap());
+    std::fs::write(dir.path().join("recording-Y.part"), "damaged").unwrap();
+
+    let (mut app, _) = App::start(None, Some(dir.path().into()));
+    assert!(app.busy.is_some());
+    let found = keep::recover(dir.path()).unwrap();
+    assert!(!empty.exists());
+    let bytes = |chunks: &[serial_diagnostics::Chunk]| -> Vec<Vec<u8>> {
+        chunks.iter().map(|c| c.bytes.clone()).collect()
+    };
+    assert_eq!(bytes(&found.data.session.chunks), bytes(&chunks));
+    assert_eq!(keep::file_name(&found.data)[..12], *"serial-COM5-");
+    send(&mut app, Msg::Recovered(Some(found)));
+    assert!(app.unsaved_here() && app.notice.as_ref().unwrap().is_err());
+    render(&app, "recovered");
+    send(&mut app, Msg::Export);
+    send(&mut app, Msg::Saved(Ok(Some("COM5.zip".into()))));
+    assert!(!copy.exists() && app.unsaved.is_none());
+    // Without a leftover the start is as usual.
+    let (mut app, _) = App::start(None, Some(dir.path().into()));
+    send(&mut app, Msg::Recovered(None));
+    assert!(app.mode == Mode::Demo && app.busy.is_none());
 }

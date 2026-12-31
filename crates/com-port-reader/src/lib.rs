@@ -3,12 +3,16 @@
 use std::{
     io::{self, Read},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    thread::JoinHandle,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use clap::{ArgAction, value_parser};
-use serial_diagnostics::{self as diag, Chunk, Direction, Origin, Session};
+use serial_diagnostics::{self as diag, Backup, Chunk, Direction, Origin, Session};
 use serial2::{CharSize, FlowControl, Parity, SerialPort, Settings, StopBits};
 
 mod cli;
@@ -22,11 +26,12 @@ pub fn list_ports() -> Result<Vec<PathBuf>, String> {
     Ok(paths)
 }
 
-/// Record one explicitly selected dedicated input at 28,800 baud, 8N2.
-/// Opening a physical port sets DTR and RTS. This never writes payloads.
-/// Run off the UI thread. A stop request keeps all completed reads.
-pub fn record(port: &Path, seconds: u64, cancel: &AtomicBool) -> Result<Session, String> {
-    record_with_preview(port, seconds, cancel, |_| {})?.complete()
+/// Modem control outputs. Some RS-485 adapters enable their transmitter by RTS,
+/// some taps take their power from both lines, so the user has to decide.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Outputs {
+    pub dtr: bool,
+    pub rts: bool,
 }
 
 #[derive(Debug)]
@@ -34,25 +39,24 @@ pub struct Capture {
     pub session: Session,
     /// A read failed after some data arrived. A deliberate stop is not a failure.
     pub interrupted: Option<String>,
+    /// Copy on the disk. Discard it once the session is exported.
+    pub backup: Option<Backup>,
 }
 
-impl Capture {
-    /// The CLI and the non-preview API only accept successful recordings.
-    fn complete(self) -> Result<Session, String> {
-        match self.interrupted {
-            Some(reason) => Err(reason),
-            None => Ok(self.session),
-        }
-    }
-}
-
-/// Like [`record`], with a synchronous callback for each completed read, in order.
-/// The callback runs on the reader thread and should return without waiting for
-/// the UI. The returned session retains every chunk regardless of UI progress.
+/// Record one explicitly selected dedicated input at 28,800 baud, 8N2.
+/// Opening a physical port sets DTR and RTS as requested. This never writes
+/// payloads. Run off the UI thread. A stop request keeps all completed reads.
+///
+/// The callback runs for each completed read, in order, on the reader thread and
+/// should return without waiting for the UI. The returned session retains every
+/// chunk regardless of UI progress. If the backup cannot be written, the
+/// recording goes on and its notes say so.
 /// Check [`Capture::interrupted`] before presenting the recording as complete.
-pub fn record_with_preview(
+pub fn record(
     port: &Path,
     seconds: u64,
+    outputs: Outputs,
+    backup: Option<&Path>,
     cancel: &AtomicBool,
     preview: impl FnMut(&Chunk),
 ) -> Result<Capture, String> {
@@ -65,9 +69,23 @@ pub fn record_with_preview(
     if cancel.load(Ordering::Relaxed) {
         return Err("Запись отменена до открытия порта.".into());
     }
-    let line = Line::default();
+    let line = Line {
+        dtr: outputs.dtr,
+        rts: outputs.rts,
+        ..Line::default()
+    };
     let input = open_port(port, &line).map_err(|e| format!("{} — {e}", port.display()))?;
-    timed_capture(input, port, &line, seconds, cancel, preview).map_err(|e| e.to_string())
+    let mut settings = settings(port, &line, seconds);
+    let backup = backup.and_then(|path| match Backup::create(path, &settings) {
+        Ok(backup) => Some(backup),
+        Err(e) => {
+            settings
+                .notes
+                .push(format!("Страховочная копия не создана. {e}"));
+            None
+        }
+    });
+    timed_capture(input, settings, seconds, backup, cancel, preview).map_err(|e| e.to_string())
 }
 
 #[derive(Debug, clap::Args, PartialEq, Eq)]
@@ -287,14 +305,7 @@ fn read_chunks(
     Ok(())
 }
 
-fn timed_capture(
-    port: impl Read,
-    path: &Path,
-    args: &Line,
-    seconds: u64,
-    cancel: &AtomicBool,
-    mut preview: impl FnMut(&Chunk),
-) -> io::Result<Capture> {
+fn settings(path: &Path, args: &Line, seconds: u64) -> diag::Settings {
     let mut settings = diag::Settings::new(Origin::Serial);
     settings.port = Some(path.display().to_string());
     settings.baud = Some(args.rate);
@@ -314,15 +325,65 @@ fn timed_capture(
     settings.notes.push(format!(
         "Запрошено {seconds} с. Метки относятся к чтениям, направление входа неизвестно."
     ));
+    settings.started_unix_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_millis() as u64);
+    settings
+}
+
+/// Writes the backup on its own thread. A slow disk must not delay the reads,
+/// because the driver keeps only a few kilobytes.
+struct Keeper {
+    chunks: mpsc::Sender<Chunk>,
+    thread: JoinHandle<(Backup, io::Result<()>)>,
+}
+
+impl Keeper {
+    /// A power failure loses at most this much of the copy.
+    const SYNC: Duration = Duration::from_secs(5);
+
+    fn start(mut backup: Backup) -> Self {
+        let (chunks, queue) = mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            let result = Self::write(&mut backup, &queue);
+            (backup, result)
+        });
+        Self { chunks, thread }
+    }
+
+    fn write(backup: &mut Backup, queue: &mpsc::Receiver<Chunk>) -> io::Result<()> {
+        let mut synced = Instant::now();
+        for chunk in queue {
+            backup.append(&chunk)?;
+            if synced.elapsed() >= Self::SYNC {
+                backup.sync()?;
+                synced = Instant::now();
+            }
+        }
+        backup.sync()
+    }
+
+    fn finish(self) -> Option<(Backup, io::Result<()>)> {
+        drop(self.chunks);
+        self.thread.join().ok()
+    }
+}
+
+fn timed_capture(
+    port: impl Read,
+    settings: diag::Settings,
+    seconds: u64,
+    backup: Option<Backup>,
+    cancel: &AtomicBool,
+    mut preview: impl FnMut(&Chunk),
+) -> io::Result<Capture> {
     let mut session = Session {
         settings,
         ..Session::default()
     };
+    let keeper = backup.map(Keeper::start);
     let mut total = 0;
-    session.settings.started_unix_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .map(|d| d.as_millis() as u64);
     let result = read_chunks(
         port,
         Some(Duration::from_secs(seconds)),
@@ -331,7 +392,7 @@ fn timed_capture(
             total += bytes.len();
             if total > diag::MAX_BYTES || session.chunks.len() >= diag::MAX_CHUNKS {
                 return Err(io::Error::other(
-                    "Превышен лимит архива. Уменьшите --duration.",
+                    "Достигнут предел одной записи, 16 МиБ или 100 000 чтений.",
                 ));
             }
             let chunk = Chunk {
@@ -339,30 +400,40 @@ fn timed_capture(
                 at_us: Some(elapsed.as_micros() as u64),
                 bytes: bytes.to_vec(),
             };
+            if let Some(keeper) = &keeper {
+                // After a disk error the queue is closed. Keep recording.
+                let _ = keeper.chunks.send(chunk.clone());
+            }
             preview(&chunk);
             session.chunks.push(chunk);
             Ok(())
         },
     );
+    let mut notes = Vec::new();
+    let backup = keeper.and_then(Keeper::finish).map(|(backup, written)| {
+        if let Err(e) = written {
+            notes.push(format!("Страховочная копия записана не полностью. {e}"));
+        }
+        backup
+    });
     if session.chunks.is_empty() {
+        if let Some(backup) = backup {
+            let _ = backup.discard();
+        }
         result?;
         return Err(io::Error::other("Нет принятых байтов. Архив не создан."));
     }
     let interrupted = result.err().map(|error| error.to_string());
     if let Some(reason) = &interrupted {
-        session
-            .settings
-            .notes
-            .push(format!("Запись прервана. Сеанс неполный. {reason}"));
+        notes.push(format!("Запись прервана. Сеанс неполный. {reason}"));
     } else if cancel.load(Ordering::Relaxed) {
-        session
-            .settings
-            .notes
-            .push("Запись остановлена пользователем.".into());
+        notes.push("Запись остановлена пользователем.".into());
     }
+    session.settings.notes.append(&mut notes);
     Ok(Capture {
         session,
         interrupted,
+        backup,
     })
 }
 
@@ -388,29 +459,55 @@ mod tests {
         }
     }
 
+    fn run(
+        port: impl Read,
+        backup: Option<Backup>,
+        cancel: &AtomicBool,
+        preview: impl FnMut(&Chunk),
+    ) -> io::Result<Capture> {
+        let settings = settings(Path::new("mock"), &Line::default(), 60);
+        timed_capture(port, settings, 60, backup, cancel, preview)
+    }
+
     #[test]
-    fn preview_recovers_a_partial_recording_but_strict_capture_rejects_it() {
+    fn an_interrupted_recording_keeps_its_data_reason_and_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("запись.part");
+        let backup = || Backup::create(&path, &diag::Settings::new(Origin::Serial)).unwrap();
         let cancel = AtomicBool::new(false);
-        let capture = |bytes: &[u8]| {
-            timed_capture(
-                bytes,
-                Path::new("mock"),
-                &Line::default(),
-                60,
-                &cancel,
-                |_| {},
-            )
-        };
-        let error = capture(&[]).unwrap_err();
+        let error = run(io::empty(), Some(backup()), &cancel, |_| {}).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+        assert!(!path.exists(), "An empty recording leaves no file");
         let bytes = [0xaa, 0x12, 0, 0x55];
-        let partial = capture(&bytes).unwrap();
+        let partial = run(&bytes[..], Some(backup()), &cancel, |_| {}).unwrap();
         assert_eq!(partial.session.chunks[0].bytes, bytes);
         let reason = partial.interrupted.as_deref().unwrap();
         assert_eq!(reason, error.to_string());
         let note = partial.session.settings.notes.last().unwrap();
         assert!(note.contains("Сеанс неполный") && note.contains(reason));
-        assert_eq!(partial.complete().unwrap_err(), error.to_string());
+        // As if the program was killed before the export.
+        drop(partial.backup);
+        let (backup, session) = Backup::recover(&path).unwrap();
+        assert_eq!(session.chunks, partial.session.chunks);
+        backup.discard().unwrap();
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_failing_backup_does_not_stop_the_recording() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("read-only.part");
+        drop(Backup::create(&path, &diag::Settings::new(Origin::Serial)).unwrap());
+        // Recovery opens the file for reading, so every write fails.
+        let (backup, _) = Backup::recover(&path).unwrap();
+        let input = [1].as_slice().chain([2].as_slice());
+        let capture = run(input, Some(backup), &AtomicBool::new(false), |_| {}).unwrap();
+        assert_eq!(capture.session.chunks.len(), 2);
+        let notes = &capture.session.settings.notes;
+        assert!(
+            notes.iter().any(|n| n.contains("не полностью")),
+            "{notes:?}"
+        );
     }
 
     #[test]
@@ -418,24 +515,16 @@ mod tests {
         let cancel = AtomicBool::new(false);
         let mut seen = Vec::new();
         let input = [0xaa, 0, 0x55].as_slice().chain([1, 0xff].as_slice());
-        let session = timed_capture(
-            input,
-            Path::new("mock"),
-            &Line::default(),
-            60,
-            &cancel,
-            |chunk| {
-                seen.push(chunk.clone());
-                if seen.len() == 2 {
-                    // A third read would return EOF and fail the recording.
-                    cancel.store(true, Ordering::Relaxed);
-                }
-            },
-        )
-        .unwrap()
-        .complete()
+        let capture = run(input, None, &cancel, |chunk| {
+            seen.push(chunk.clone());
+            if seen.len() == 2 {
+                // A third read would return EOF and interrupt the recording.
+                cancel.store(true, Ordering::Relaxed);
+            }
+        })
         .unwrap();
-        assert_eq!(seen, session.chunks);
+        assert_eq!(capture.interrupted, None);
+        assert_eq!(seen, capture.session.chunks);
         assert_eq!(seen[0].bytes, [0xaa, 0, 0x55]);
         assert_eq!(seen[1].bytes, [1, 0xff]);
         assert!(seen[0].at_us.unwrap() <= seen[1].at_us.unwrap());
@@ -453,62 +542,32 @@ mod tests {
             }
         }
         let cancel = AtomicBool::new(false);
-        let session = timed_capture(
-            One(&cancel),
-            Path::new("mock"),
-            &Line::default(),
-            3600,
-            &cancel,
-            |_| {},
-        )
-        .unwrap()
-        .complete()
-        .unwrap();
+        let capture = run(One(&cancel), None, &cancel, |_| {}).unwrap();
+        assert_eq!(capture.interrupted, None);
+        let session = capture.session;
         assert_eq!(session.settings.format.as_deref(), Some("8N2"));
         assert_eq!(session.settings.baud, Some(28_800));
         assert_eq!(session.chunks.len(), 1);
         assert_eq!(session.chunks[0].bytes, [0xAA, 0, 0x55]);
         assert_eq!(session.chunks[0].direction, Direction::Unknown);
-        assert!(
-            session
-                .settings
-                .notes
-                .last()
-                .unwrap()
-                .contains("остановлена")
-        );
-        let err = timed_capture(
-            io::empty(),
-            Path::new("mock"),
-            &Line::default(),
-            60,
-            &cancel,
-            |_| {},
-        )
-        .unwrap_err();
+        let note = session.settings.notes.last().unwrap();
+        assert!(note.contains("остановлена"));
+        let err = run(io::empty(), None, &cancel, |_| {}).unwrap_err();
         assert!(err.to_string().contains("Нет принятых байтов"));
     }
 
     #[test]
     fn reject_invalid_or_cancelled_recording_before_open() {
-        let cancelled = AtomicBool::new(true);
-        assert!(
-            record(Path::new("mock"), 1, &cancelled)
-                .unwrap_err()
-                .contains("отменена")
-        );
-        cancelled.store(false, Ordering::Relaxed);
+        let cancel = AtomicBool::new(true);
+        let attempt = |port: &str, seconds| {
+            let outputs = Outputs::default();
+            record(Path::new(port), seconds, outputs, None, &cancel, |_| {}).unwrap_err()
+        };
+        assert!(attempt("mock", 1).contains("отменена"));
+        cancel.store(false, Ordering::Relaxed);
         for duration in [0, 3601] {
-            assert!(
-                record(Path::new("mock"), duration, &cancelled)
-                    .unwrap_err()
-                    .contains("Длительность")
-            );
+            assert!(attempt("mock", duration).contains("Длительность"));
         }
-        assert!(
-            record(Path::new(""), 1, &cancelled)
-                .unwrap_err()
-                .contains("вход")
-        );
+        assert!(attempt("", 1).contains("вход"));
     }
 }

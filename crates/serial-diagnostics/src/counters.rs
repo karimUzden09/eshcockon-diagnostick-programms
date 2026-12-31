@@ -12,7 +12,7 @@
 //! the second one the unsigned counts exactly as received from the controller.
 use crate::{LogFile, Origin, Session};
 use chrono::{DateTime, Datelike, NaiveDate, NaiveTime};
-use eshkakon_collector::measure::counter_scale;
+use eshkakon_collector::measure::{counter_full_scale, counter_scale};
 use eshkakon_telemetry::Source;
 use std::borrow::Cow;
 
@@ -23,6 +23,11 @@ const FRESH: i64 = 300;
 /// Damaged journals must not produce an unlimited number of series.
 const MAX_SERIES: usize = 64;
 const STATION: &str = "Эшкакон";
+/// The coefficients on the site may differ from the saved ones, so only a flow
+/// of twice the full scale is certainly a damaged reading.
+const MARGIN: f64 = 2.;
+/// Rows carry the time of processing. Allow for a delayed reply, in seconds.
+const DELAY: f64 = 30.;
 
 type Values = [Option<f64>; 4];
 
@@ -39,8 +44,11 @@ pub enum Unit {
 pub struct Hour {
     /// End of the hour, in seconds of the local clock of that PC.
     pub end: i64,
-    /// None if a boundary reading is missing or the counter went backwards.
+    /// None if a boundary reading is missing, the counter went backwards or
+    /// rose faster than the flow can be.
     pub volumes: Values,
+    /// The clock was set back, and this hour is already in the table.
+    pub again: bool,
 }
 
 impl Hour {
@@ -67,9 +75,13 @@ pub struct Series {
     pub end: i64,
     pub first: Values,
     pub last: Values,
-    /// Sum of the increments, in m³. Resets are excluded, pauses are not.
+    /// Sum of the increments, in m³. Resets and jumps are excluded, pauses are not.
     pub total: Values,
     pub resets: [usize; 4],
+    /// Increments above any possible flow, e.g. the return from a false zero.
+    pub jumps: [usize; 4],
+    /// Rows of overlapping journals of the same source, not counted twice.
+    pub repeated: usize,
     pub gaps: usize,
     pub longest_gap: i64,
     pub clock_steps: usize,
@@ -103,12 +115,13 @@ impl Series {
         for i in 0..4 {
             let name = format!("R{} {}", i + 1, self.names[i]);
             text.push_str(&format!(
-                "{}: {} → {}, прирост {} м³, сбросов {}\n",
+                "{}: {} → {}, прирост {} м³, сбросов {}, скачков {}\n",
                 name.trim_end(),
                 amount(self.first[i], 0),
                 amount(self.last[i], 0),
                 amount(self.total[i], self.places()),
-                self.resets[i]
+                self.resets[i],
+                self.jumps[i]
             ));
         }
         text.push_str(&format!(
@@ -118,6 +131,12 @@ impl Series {
             self.longest_gap / 60,
             self.clock_steps
         ));
+        if self.repeated > 0 {
+            text.push_str(&format!(
+                "Повторных записей из пересекающихся журналов пропущено: {}\n",
+                self.repeated
+            ));
+        }
         text
     }
 }
@@ -155,6 +174,12 @@ pub fn amount(value: Option<f64>, places: usize) -> String {
 struct Track {
     series: Series,
     scale: Option<[f64; 4]>,
+    /// Highest plausible flow, in m³/h.
+    limits: [f64; 4],
+    log: usize,
+    /// Time already covered when a new journal of this source begins.
+    covered: Option<i64>,
+    last_hour: i64,
     previous: (i64, Values),
     /// Reading at the start of the current hour, if one was fresh enough.
     opening: Values,
@@ -162,7 +187,13 @@ struct Track {
 }
 
 impl Track {
-    fn new(source: &str, row: &Reading) -> Self {
+    fn new(source: &str, log: usize, row: &Reading) -> Self {
+        let full = match row.unit {
+            Unit::Volume if row.station == STATION => counter_full_scale(Source::A),
+            Unit::Raw => counter_full_scale(Source::B),
+            // Another station of the same water utility. Only exclude nonsense.
+            Unit::Volume => [10_000.; 4],
+        };
         let on_the_hour = row.at.rem_euclid(HOUR) == 0;
         Self {
             series: Series {
@@ -177,6 +208,8 @@ impl Track {
                 last: row.values,
                 total: [None; 4],
                 resets: [0; 4],
+                jumps: [0; 4],
+                repeated: 0,
                 gaps: 0,
                 longest_gap: 0,
                 clock_steps: 0,
@@ -187,6 +220,10 @@ impl Track {
                 Unit::Raw if row.station == STATION => Some(counter_scale(Source::B)),
                 Unit::Raw => None,
             },
+            limits: full.map(|flow| flow * MARGIN),
+            log,
+            covered: None,
+            last_hour: i64::MIN,
             previous: (row.at, row.values),
             opening: if on_the_hour { row.values } else { [None; 4] },
             broken: [false; 4],
@@ -202,17 +239,31 @@ impl Track {
                 }
             }
         }
-        self.series.hours.push(Hour { end, volumes });
+        self.series.hours.push(Hour {
+            end,
+            volumes,
+            again: end <= self.last_hour,
+        });
+        self.last_hour = self.last_hour.max(end);
         self.opening = closing;
         self.broken = [false; 4];
     }
 
-    fn compare(&mut self, before: Values, now: Values) {
+    fn compare(&mut self, before: Values, now: Values, seconds: u64) {
         for i in 0..4 {
             match (before[i], now[i]) {
                 (Some(a), Some(b)) if b >= a => {
                     if let Some(scale) = self.scale {
-                        *self.series.total[i].get_or_insert(0.) += (b - a) * scale[i];
+                        let volume = (b - a) * scale[i];
+                        // Both rounded readings may add up to one cubic metre.
+                        let most = self.limits[i] / 3600. * (seconds as f64 + DELAY) + 1.;
+                        let total = self.series.total[i].get_or_insert(0.);
+                        if volume <= most {
+                            *total += volume;
+                        } else {
+                            self.series.jumps[i] += 1;
+                            self.broken[i] = true;
+                        }
                     }
                 }
                 (Some(_), Some(_)) => {
@@ -224,9 +275,25 @@ impl Track {
         }
     }
 
+    /// A copy of a journal, or two journals of the same month, must not double
+    /// the volume. Within one file every row counts, even after a clock step.
+    fn feed(&mut self, log: usize, row: &Reading) {
+        if self.log != log {
+            self.log = log;
+            self.covered = Some(self.previous.0);
+        }
+        if self.covered.is_some_and(|until| row.at <= until) {
+            self.series.repeated += 1;
+            return;
+        }
+        self.covered = None;
+        self.push(row);
+    }
+
     fn push(&mut self, row: &Reading) {
         let (before, old) = self.previous;
         let (at, now) = (row.at, row.values);
+        let seconds = at.abs_diff(before);
         self.series.records += 1;
         self.previous = (at, now);
         self.series.start = self.series.start.min(at);
@@ -245,7 +312,7 @@ impl Track {
             // The repeated hour cannot be split reliably. Do not guess.
             self.series.clock_steps += 1;
             self.close_hour(boundary, [None; 4]);
-            self.compare(old, now);
+            self.compare(old, now, seconds);
             self.broken = [false; 4];
             return;
         }
@@ -254,12 +321,12 @@ impl Track {
             self.series.longest_gap = self.series.longest_gap.max(at - before);
         }
         if at < boundary {
-            self.compare(old, now);
+            self.compare(old, now, seconds);
             return;
         }
         if at == boundary {
             // A reading taken exactly on the hour belongs to both hours.
-            self.compare(old, now);
+            self.compare(old, now, seconds);
             self.close_hour(boundary, now);
             return;
         }
@@ -277,7 +344,7 @@ impl Track {
                 [None; 4]
             };
         }
-        self.compare(old, now);
+        self.compare(old, now, seconds);
         if at >= boundary + HOUR {
             self.broken = [false; 4];
         }
@@ -424,7 +491,7 @@ pub(crate) fn collect(session: &Session) -> Vec<Series> {
         .collect();
     logs.sort_by_key(|&(source, start, _)| (source, start));
     let mut tracks: Vec<Track> = Vec::new();
-    for (source, _, log) in logs {
+    for (n, (source, _, log)) in logs.into_iter().enumerate() {
         readings(log, |reading| {
             let found = tracks.iter().position(|t| {
                 t.series.source == source
@@ -432,9 +499,9 @@ pub(crate) fn collect(session: &Session) -> Vec<Series> {
                     && t.series.station == reading.station
             });
             if let Some(i) = found {
-                tracks[i].push(&reading);
+                tracks[i].feed(n, &reading);
             } else if tracks.len() < MAX_SERIES {
-                tracks.push(Track::new(source, &reading));
+                tracks.push(Track::new(source, n, &reading));
             }
         });
     }
@@ -509,7 +576,7 @@ mod tests {
     fn raw_rows_use_profile_b_scale_and_keep_the_full_unsigned_range() {
         // R1 and R2 of profile B use 3.6, so 1000 counts equal exactly 1 m³.
         let text = raw("1.03.2025 23:00:00", [4_000_000_000, 0, 0, 0])
-            + &raw("1.03.2025 23:59:59", [4_000_500_000, 2000, 0, 0])
+            + &raw("1.03.2025 23:59:59", [4_000_990_000, 2000, 0, 3_590_000])
             + &raw("2.03.2025", [4_001_000_000, 3000, 0, 3_600_000]);
         let s = &journal(&[("source-02-0001.txt", &text)])[0];
         assert_eq!((s.unit, s.records), (Unit::Raw, 3));
@@ -550,6 +617,82 @@ mod tests {
         assert_eq!(hours[3], (13, Some(1.), Some(1.)));
         assert!(hours[4..].iter().all(|h| h.1.is_none()));
         assert_eq!(s.total[1], Some(8.));
+    }
+
+    #[test]
+    fn one_damaged_reading_never_becomes_a_volume() {
+        let volumes = |s: &Series| -> Vec<_> { s.hours.iter().map(|h| h.volumes[0]).collect() };
+        // A false zero right before the hour. The way back is not a flow.
+        let zero = raw("1.03.2025 8:00:00", [3_000_000_000, 0, 0, 0])
+            + &raw("1.03.2025 8:59:50", [0, 0, 0, 0])
+            + &raw("1.03.2025 9:00:10", [3_000_060_000, 0, 0, 0])
+            + &raw("1.03.2025 10:00:00", [3_000_120_000, 0, 0, 0])
+            + &raw("1.03.2025 11:00:00", [3_000_180_000, 0, 0, 0]);
+        let s = &journal(&[("source-01-0001.txt", &zero)])[0];
+        assert_eq!(volumes(s), [None, None, Some(60.)]);
+        assert_eq!((s.resets[0], s.jumps[0]), (1, 1));
+        assert_eq!(s.total, [Some(120.), Some(0.), Some(0.), Some(0.)]);
+        assert!(s.summary().contains("сбросов 1, скачков 1"));
+        // A false maximum in the middle of an hour.
+        let high = raw("1.03.2025 8:00:00", [1000, 0, 0, 0])
+            + &raw("1.03.2025 8:30:00", [4_000_000_000, 0, 0, 0])
+            + &raw("1.03.2025 8:30:20", [2000, 0, 0, 0])
+            + &raw("1.03.2025 9:00:00", [3000, 0, 0, 0])
+            + &raw("1.03.2025 10:00:00", [5000, 0, 0, 0]);
+        let s = &journal(&[("source-01-0001.txt", &high)])[0];
+        assert_eq!(volumes(s), [None, Some(2.)]);
+        assert_eq!(s.total[0], Some(3.));
+        // The largest real flow passes, even over a day without readings.
+        let full = raw("1.03.2025 8:00:00", [0, 0, 0, 0])
+            + &raw("1.03.2025 9:00:00", [3_600_000, 0, 0, 0])
+            + &raw("2.03.2025 9:00:00", [25 * 3_600_000, 0, 0, 0]);
+        let s = &journal(&[("source-01-0001.txt", &full)])[0];
+        assert_eq!(s.hours[0].volumes[0], Some(3600.));
+        assert_eq!((s.jumps[0], s.total[0]), (0, Some(90_000.)));
+    }
+
+    #[test]
+    fn overlapping_journals_of_one_source_are_counted_once() {
+        let rows = |from: u32, to: u32| -> String {
+            (from..=to)
+                .map(|h| raw(&format!("1.03.2025 {h}:00:00"), [h * 1000, 0, 0, 0]))
+                .collect()
+        };
+        let (day, morning, evening) = (rows(1, 20), rows(1, 5), rows(15, 23));
+        let copies = journal(&[
+            ("source-01-0001.txt", &day),
+            ("source-01-0002.txt", &morning),
+            ("source-01-0003.txt", &evening),
+            ("source-01-0004.txt", &day),
+        ]);
+        let whole = journal(&[("source-01-0001.txt", &rows(1, 23))]);
+        assert_eq!(copies[0].hours, whole[0].hours);
+        assert_eq!(copies[0].total, whole[0].total);
+        assert_eq!((copies[0].clock_steps, copies[0].resets), (0, [0; 4]));
+        assert_eq!((copies[0].records, copies[0].repeated), (23, 5 + 6 + 20));
+        assert!(copies[0].summary().contains("пропущено: 31"));
+        assert_eq!(whole[0].repeated, 0);
+    }
+
+    #[test]
+    fn hours_repeated_after_a_clock_step_are_marked() {
+        let text = raw("1.03.2025 10:00:00", [0, 0, 0, 0])
+            + &raw("1.03.2025 11:00:00", [60_000, 0, 0, 0])
+            + &raw("1.03.2025 11:20:00", [80_000, 0, 0, 0])
+            + &raw("1.03.2025 10:00:00", [90_000, 0, 0, 0])
+            + &raw("1.03.2025 11:00:00", [140_000, 0, 0, 0])
+            + &raw("1.03.2025 12:00:00", [190_000, 0, 0, 0])
+            + &raw("1.03.2025 13:00:00", [240_000, 0, 0, 0]);
+        let s = &journal(&[("source-01-0001.txt", &text)])[0];
+        let hours: Vec<_> = s
+            .hours
+            .iter()
+            .map(|h| (h.end / HOUR % 24, h.volumes[0], h.again))
+            .collect();
+        assert_eq!(hours[0], (11, Some(60.), false));
+        assert_eq!(hours[1], (12, None, false));
+        assert!(hours[2..4].iter().all(|h| h.2), "{hours:?}");
+        assert_eq!(hours.last(), Some(&(13, Some(50.), false)));
     }
 
     #[test]

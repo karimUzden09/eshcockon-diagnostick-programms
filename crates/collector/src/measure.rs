@@ -131,6 +131,11 @@ pub fn counter_scale(source: Source) -> [f64; 4] {
     PROFILES[source.index()].k1r.map(|k| k / (K2R * 3600.))
 }
 
+/// Flow at the full scale of each counter input R1..R4, in m³/h.
+pub fn counter_full_scale(source: Source) -> [f64; 4] {
+    PROFILES[source.index()].k1r
+}
+
 /// Payload offsets are zero-based. Delphi stores the first byte as md0[1].
 /// Restrict this reader to the two expected response shapes. In particular,
 /// do not interpret a short acknowledgement as fresh measurements.

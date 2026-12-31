@@ -51,6 +51,8 @@ pub struct Analysis {
     /// Number of *bytes* outside frames, not number of noise fragments.
     pub noise: usize,
     pub duration_us: Option<u64>,
+    /// Records counted above but not kept in `frames`, e.g. on a noisy line.
+    pub omitted: usize,
     /// Counter rows of DOM2000 journals. They are text, not packets.
     pub counters: Vec<Series>,
 }
@@ -108,6 +110,12 @@ impl Analysis {
             self.escape,
             self.noise
         );
+        if self.omitted > 0 {
+            text.push_str(&format!(
+                "Записей не показано: {}. Байты сохранены полностью.\n",
+                self.omitted
+            ));
+        }
         for series in &self.counters {
             text.push('\n');
             text.push_str(&series.summary());
@@ -115,12 +123,8 @@ impl Analysis {
         text
     }
 
-    fn add(&mut self, record: Record) -> Result<(), String> {
-        if self.frames.len() >= MAX_CHUNKS {
-            return Err(format!(
-                "Больше {MAX_CHUNKS} записей. Откройте меньший фрагмент."
-            ));
-        }
+    /// Too many records must not make a recording impossible to save or open.
+    fn add(&mut self, record: Record) {
         match record.status {
             Status::Valid => {
                 self.valid += 1;
@@ -134,8 +138,11 @@ impl Analysis {
             Status::Escape => self.escape += 1,
             Status::Noise => self.noise += record.bytes.len(),
         }
-        self.frames.push(record);
-        Ok(())
+        if self.frames.len() < MAX_CHUNKS {
+            self.frames.push(record);
+        } else {
+            self.omitted += 1;
+        }
     }
 }
 
@@ -209,9 +216,9 @@ impl Pending {
         out: &mut Analysis,
         direction: Direction,
         result: Option<Result<Packet, Fault>>,
-    ) -> Result<(), String> {
+    ) {
         if self.bytes.is_empty() {
-            return Ok(());
+            return;
         }
         let (status, label, detail) = match &result {
             Some(Ok(_)) => (Status::Valid, "", ""),
@@ -243,30 +250,29 @@ impl Pending {
         if let Some(Ok(p)) = result {
             describe(&mut record, p);
         }
-        out.add(record)
+        out.add(record);
     }
 
-    fn close(&mut self, out: &mut Analysis, direction: Direction) -> Result<(), String> {
+    fn close(&mut self, out: &mut Analysis, direction: Direction) {
         let partial = self.bytes.first() == Some(&START);
-        self.finish(out, direction, partial.then_some(Err(Fault::Partial)))
+        self.finish(out, direction, partial.then_some(Err(Fault::Partial)));
     }
 
-    fn wire(&mut self, out: &mut Analysis, c: &Chunk) -> Result<(), String> {
+    fn wire(&mut self, out: &mut Analysis, c: &Chunk) {
         for (i, &byte) in c.bytes.iter().enumerate() {
             if byte == START && !self.bytes.is_empty() {
-                self.close(out, c.direction)?;
+                self.close(out, c.direction);
             }
             self.append(byte, out.bytes + i, c.at_us);
             if let Some(result) = self.decoder.push(byte) {
-                self.finish(out, c.direction, Some(result))?;
+                self.finish(out, c.direction, Some(result));
             } else if self.bytes.len() == Self::PREVIEW && self.bytes[0] != START {
-                self.finish(out, c.direction, None)?;
+                self.finish(out, c.direction, None);
             }
         }
-        Ok(())
     }
 
-    fn journal(&mut self, out: &mut Analysis, c: &Chunk) -> Result<(), String> {
+    fn journal(&mut self, out: &mut Analysis, c: &Chunk) {
         // otlm prints bytes after unescaping and may print one stale byte.
         // Never join log lines or pass an unescaped payload through Stream.
         let len = if c.bytes.first() == Some(&START) {
@@ -280,19 +286,19 @@ impl Pending {
         for (i, &b) in body.iter().enumerate() {
             self.append(b, out.bytes + i, c.at_us);
         }
-        self.finish(out, c.direction, Some(journal_packet(body)))?;
+        self.finish(out, c.direction, Some(journal_packet(body)));
         for (i, &b) in extra.iter().enumerate() {
             self.append(b, out.bytes + body.len() + i, c.at_us);
             if self.bytes.len() == Self::PREVIEW {
-                self.finish(out, c.direction, None)?;
+                self.finish(out, c.direction, None);
             }
         }
-        self.finish(out, c.direction, None)
+        self.finish(out, c.direction, None);
     }
 }
 
 /// Decoder for one session. Pass the same initially empty `Analysis` to each
-/// call. An error is terminal, e.g. if the recording exceeds the archive limits.
+/// call. An error is terminal and means that the recording exceeds the archive limits.
 pub struct StreamAnalyzer {
     origin: Origin,
     streams: [Pending; 3],
@@ -347,9 +353,9 @@ impl StreamAnalyzer {
         }
         let pending = &mut self.streams[Self::index(c.direction)];
         if self.origin == Origin::Dom2000 {
-            pending.journal(out, c)?;
+            pending.journal(out, c);
         } else {
-            pending.wire(out, c)?;
+            pending.wire(out, c);
         }
         self.chunks += 1;
         out.bytes += c.bytes.len();
@@ -359,13 +365,12 @@ impl StreamAnalyzer {
 
     /// Flush trailing noise and truncated packets and restore start-offset order
     /// if packets from different directions completed out of sequence.
-    pub fn finish(mut self, out: &mut Analysis) -> Result<(), String> {
+    pub fn finish(mut self, out: &mut Analysis) {
         out.source = self.source();
         for direction in [Direction::Tx, Direction::Rx, Direction::Unknown] {
-            self.streams[Self::index(direction)].close(out, direction)?;
+            self.streams[Self::index(direction)].close(out, direction);
         }
         out.frames.sort_unstable_by_key(|r| r.offset);
-        Ok(())
     }
 }
 
@@ -378,7 +383,7 @@ pub fn analyze(session: &Session) -> Result<Analysis, String> {
     for c in &session.chunks {
         analyzer.push(&mut out, c)?;
     }
-    analyzer.finish(&mut out)?;
+    analyzer.finish(&mut out);
     out.counters = counters::collect(session);
     Ok(out)
 }
@@ -490,7 +495,7 @@ mod tests {
         live.push(&mut a, &chunk(Rx, &ESCAPED[7..])).unwrap();
         assert!(live.pending(Rx).is_empty());
         assert_eq!(a.frames[1].direction, Rx);
-        live.finish(&mut a).unwrap();
+        live.finish(&mut a);
         assert_eq!((a.valid, a.tx, a.rx), (2, 1, 1));
         assert_eq!(a.frames[0].at_us, Some(11));
         assert_eq!(a.frames[0].bytes, ESCAPED);
@@ -522,7 +527,7 @@ mod tests {
             assert_eq!((a.tx, a.rx, a.crc), (12, 21, 3));
             let whole = analyze(&session).unwrap();
             assert_eq!(a, whole);
-            live.finish(&mut a).unwrap();
+            live.finish(&mut a);
             assert_eq!(a, whole);
         }
     }
@@ -536,7 +541,7 @@ mod tests {
         live.push(&mut a, &chunk(Unknown, &[0xaa, 2])).unwrap();
         assert_eq!(a.partial, 1);
         assert_eq!(live.pending(Unknown), &[0xaa, 2]);
-        live.finish(&mut a).unwrap();
+        live.finish(&mut a);
         assert_eq!(a.partial, 2);
         assert_eq!(a.frames[1].offset, 2);
     }
@@ -614,6 +619,10 @@ mod tests {
             chunks: vec![chunk(Unknown, &vec![0xaa; MAX_CHUNKS + 1])],
             ..Session::default()
         };
-        assert!(analyze(&too_many).is_err());
+        // The excess is counted, not refused. Otherwise it could not be saved.
+        let a = analyze(&too_many).unwrap();
+        assert_eq!((a.frames.len(), a.omitted), (MAX_CHUNKS, 1));
+        assert_eq!((a.bytes, a.partial), (MAX_CHUNKS + 1, MAX_CHUNKS + 1));
+        assert!(a.summary().contains("Записей не показано: 1"));
     }
 }

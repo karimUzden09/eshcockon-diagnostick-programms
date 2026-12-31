@@ -70,6 +70,7 @@ fn dom2000_logs_keep_original_encoding_and_unknown_tail_and_use_relative_time() 
         .encode(concat!(
             "1.03.2025 23:59:49  Программа работает!  AA 00\r\n",
             "1.03.2025 23:59:50  !  AA 12 1A 01 00 AA 55 00\r\n",
+            "2.03.2025  !  AA 12 1A 07 00 00 00\r\n",
             "2.03.2025 0:00:10  CRC1?(FA)   AA 12 1A 02 00 FF 00\r\n",
             "2.03.2025 0:00:11  CRC2(1021)   AA 12 1A 02 00 04 00 04\r\n",
             "2.03.2025 0:00:13  ! AA 1"
@@ -80,13 +81,14 @@ fn dom2000_logs_keep_original_encoding_and_unknown_tail_and_use_relative_time() 
     assert_eq!(logs.settings.origin, Origin::Dom2000);
     assert_eq!(logs.settings.started_unix_ms, None);
     assert_eq!(logs.logs[0].bytes, bytes.as_ref());
-    assert_eq!(logs.chunks.len(), 3);
+    assert_eq!(logs.chunks.len(), 4);
     assert_eq!(
         logs.chunks[0].bytes,
         [0xaa, 0x12, 0x1a, 1, 0, 0xaa, 0x55, 0]
     );
     assert_eq!(logs.chunks[0].direction, Direction::Rx);
-    assert_eq!(logs.chunks[1].at_us, Some(20_000_000));
+    assert_eq!(logs.chunks[1].at_us, Some(10_000_000), "Exactly midnight");
+    assert_eq!(logs.chunks[2].at_us, Some(20_000_000));
     let out = path.with_extension("zip");
     save(&out, &logs, "Тест").unwrap();
     assert_eq!(load(&out).unwrap(), logs);
@@ -106,6 +108,7 @@ fn bat_sources_are_kept_separate_without_a_fake_common_clock() {
             ),
             ("source-01/2025/Март_2025.txt", row),
             ("source-02/2025/Март_2025.txt", row),
+            ("source-02/2025/Копия Март_2025.txt", row),
         ],
     );
     let s = load(&zip).unwrap();
@@ -114,6 +117,7 @@ fn bat_sources_are_kept_separate_without_a_fake_common_clock() {
     assert_eq!(s.chunks.len(), 2);
     assert!(s.chunks.iter().all(|c| c.at_us.is_none()));
     assert!(s.settings.notes.iter().any(|n| n.contains("пропуск")));
+    assert!(s.settings.notes.iter().any(|n| n.contains("копия")));
     let empty = temp.path().join("empty.txt");
     fs::write(&empty, "13.03.2013 15:28:21  Программа закрыта.").unwrap();
     assert!(load(&empty).unwrap().chunks.is_empty());
@@ -145,6 +149,19 @@ fn reject_tampered_archives_even_with_consistent_zip_crc() {
     broken.insert("events.jsonl".into(), events.to_vec());
     broken.insert("manifest.json".into(), serde_json::to_vec(&m).unwrap());
     assert!(restore(broken).is_err());
+}
+
+#[test]
+fn an_archive_too_large_to_reopen_is_not_published() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("large.zip");
+    let session = import::hex(b"0 TX 00").unwrap();
+    let error = write_archive(&path, &session, "", 100).unwrap_err();
+    assert!(error.to_string().contains("Архив больше"));
+    assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+    write_archive(&path, &session, "", MAX_ZIP as u64).unwrap();
+    let error = save(&path, &session, "").unwrap_err();
+    assert!(error.contains("другое имя"));
 }
 
 #[test]

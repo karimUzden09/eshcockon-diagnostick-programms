@@ -17,7 +17,7 @@ pub const SELECT: Color = color!(0x1d3b54);
 pub const PANEL: Color = color!(0x121e2d);
 pub const RAISED: Color = color!(0x1a2a3e);
 pub const DIM: Color = color!(0x152436);
-const DARK: Color = color!(0x072721);
+pub const DARK: Color = color!(0x072721);
 pub const GOLD: Color = color!(0xffc767);
 pub const ROW: f32 = 34.;
 pub const TABS: f32 = 38.;
@@ -170,7 +170,7 @@ impl App {
             .max(2.) as usize
     }
     fn top(&self) -> Item<'_> {
-        let ready = self.busy.is_none() && !self.capturing();
+        let ready = self.busy.is_none() && !self.capturing() && self.ask.is_none();
         let tab = |label: &str, mode| {
             let active = mode == self.mode;
             btn(
@@ -427,7 +427,11 @@ impl App {
             .align_y(Center),
         ]
         .spacing(5);
-        let mut content = row![source, space().width(Fill)].align_y(Center);
+        let mut content = row![source].spacing(14).align_y(Center);
+        if self.unsaved_here() {
+            content = content.push(chip("Не сохранено", GOLD));
+        }
+        content = content.push(space().width(Fill));
         if !self.small() && !self.compact() {
             let map = column![
                 row![
@@ -962,6 +966,9 @@ impl App {
     pub(super) fn view(&self) -> Item<'_> {
         let gutter = if self.small() { 8 } else { 14 };
         let mut body = widget::Column::new().spacing(gutter);
+        if self.ask.is_some() {
+            return column![self.top(), self.question()].into();
+        }
         if let Some(form) = &self.input
             && !self.capturing()
         {
@@ -1099,7 +1106,7 @@ fn input_view(form: &input::Form) -> Item<'_> {
         .spacing(14)
         .align_y(Center),
         line(),
-        txt("28 800 бод   ·   8N2   ·   DTR и RTS включены", 15, TX),
+        txt("28 800 бод   ·   8N2   ·   Монитор только слушает", 15, TX),
     ]
     .spacing(13);
     let ports = pick_list(form.ports.as_slice(), form.port.as_ref(), |s| {
@@ -1130,6 +1137,29 @@ fn input_view(form: &input::Form) -> Item<'_> {
                 .text_size(15)
                 .on_toggle(|v| Msg::Input(Action::Confirm(v))),
         )
+        .push(line())
+        .push(
+            row![
+                label("Сигналы порта"),
+                checkbox(form.outputs.dtr)
+                    .label("DTR")
+                    .size(17)
+                    .text_size(15)
+                    .on_toggle(|v| Msg::Input(Action::Dtr(v))),
+                checkbox(form.outputs.rts)
+                    .label("RTS")
+                    .size(17)
+                    .text_size(15)
+                    .on_toggle(|v| Msg::Input(Action::Rts(v))),
+            ]
+            .spacing(18)
+            .align_y(Center),
+        )
+        .push(txt(
+            "Включайте, только если переходник питается от порта и без них байты не идут. На адаптере RS-485 сигнал RTS может включить передатчик и помешать линии.",
+            14,
+            if form.outputs.rts { GOLD } else { MUTED },
+        ))
         .push(
             row![
                 btn(

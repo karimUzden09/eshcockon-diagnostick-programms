@@ -1,6 +1,6 @@
 use super::*;
 use clap::{ArgGroup, Parser};
-use std::{fs::File, io::Write, process::ExitCode, thread};
+use std::{fs::File, io::Write, process::ExitCode, sync::Arc, thread};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -72,7 +72,7 @@ fn capture(
     })
 }
 
-fn serial(path: &Path, args: &Args) -> io::Result<Option<Session>> {
+fn serial(path: &Path, args: &Args) -> io::Result<Option<Capture>> {
     if let Some(path) = args
         .f_path
         .as_ref()
@@ -98,6 +98,23 @@ fn serial(path: &Path, args: &Args) -> io::Result<Option<Session>> {
             }
         })
         .transpose()?;
+    let cancel = Arc::new(AtomicBool::new(false));
+    let timed = match (args.duration, &args.archive) {
+        (Some(seconds), Some(archive)) => {
+            let settings = settings(path, &args.line, seconds);
+            // Fail now rather than after an hour if the folder is not writable.
+            let copy = backup_path(archive);
+            let backup = Backup::create(&copy, &settings)
+                .map_err(|e| io::Error::new(e.kind(), format!("{} — {e}", copy.display())))?;
+            // Closing the console on Windows ends the process anyway, but the
+            // backup stays on the disk.
+            let signal = Arc::clone(&cancel);
+            ctrlc::set_handler(move || signal.store(true, Ordering::Relaxed))
+                .map_err(io::Error::other)?;
+            Some((seconds, settings, backup))
+        }
+        _ => None,
+    };
 
     #[cfg(unix)]
     if is_pty(path) {
@@ -113,18 +130,8 @@ fn serial(path: &Path, args: &Args) -> io::Result<Option<Session>> {
         args.line.stop_bits,
         args.seconds
     );
-    if let Some(seconds) = args.duration {
-        return timed_capture(
-            port,
-            path,
-            &args.line,
-            seconds,
-            &AtomicBool::new(false),
-            |_| {},
-        )?
-        .complete()
-        .map_err(io::Error::other)
-        .map(Some);
+    if let Some((seconds, settings, backup)) = timed {
+        return timed_capture(port, settings, seconds, Some(backup), &cancel, |_| {}).map(Some);
     }
     let mut stdout = io::stdout().lock();
     capture(
@@ -134,6 +141,13 @@ fn serial(path: &Path, args: &Args) -> io::Result<Option<Session>> {
         Duration::from_secs(args.seconds),
     )?;
     Ok(None)
+}
+
+/// Next to the archive, so it is easy to find and on the same disk.
+fn backup_path(archive: &Path) -> PathBuf {
+    let mut path = archive.as_os_str().to_owned();
+    path.push(".part");
+    path.into()
 }
 
 fn run(args: &Args) -> Result<(), String> {
@@ -159,7 +173,16 @@ fn run(args: &Args) -> Result<(), String> {
                 path.display()
             ));
         }
+        let copy = backup_path(path);
+        if args.serial.is_some() && copy.exists() {
+            return Err(format!(
+                "Прошлая запись не завершена, её данные в {0}. Сохраните их командой \
+                 --analyze {0} --archive новое-имя.zip и удалите файл PART.",
+                copy.display()
+            ));
+        }
     }
+    let mut recorded = None;
     let session = if let Some(path) = &args.analyze {
         diag::load(path)?
     } else if let Some(profile) = &args.demo {
@@ -171,20 +194,42 @@ fn run(args: &Args) -> Result<(), String> {
         diag::demo(profile, args.cycles, args.fault_every)?
     } else {
         let path = args.serial.as_deref().ok_or("Не указан источник")?;
-        let Some(session) = serial(path, args).map_err(|e| format!("{} — {e}", path.display()))?
+        let Some(capture) = serial(path, args).map_err(|e| format!("{} — {e}", path.display()))?
         else {
             return Ok(());
         };
-        session
+        recorded = Some((capture.interrupted, capture.backup));
+        capture.session
     };
-    let summary = diag::analyze(&session)?.summary();
+    // The bytes are worth more than the report. Save them even without it.
+    let (summary, failure) = match diag::analyze(&session) {
+        Ok(analysis) => (analysis.summary(), None),
+        Err(e) if recorded.is_some() => (format!("Разбор не выполнен. {e}\n"), Some(e)),
+        Err(e) => return Err(e),
+    };
+    let (interrupted, backup) = recorded.unwrap_or_default();
     if let Some(path) = &args.archive {
-        diag::save(path, &session, &summary)?;
+        diag::save(path, &session, &summary).map_err(|e| match &backup {
+            Some(copy) => format!("{e} Принятые данные остались в {}", copy.path().display()),
+            None => e,
+        })?;
         eprintln!("Архив сохранён в {}", path.display());
+        if let Some(copy) = backup
+            && let Err(e) = copy.discard()
+        {
+            eprintln!("Не удалось удалить {} — {e}", copy.path().display());
+        }
     }
     io::stdout()
         .write_all(summary.as_bytes())
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    match (interrupted, failure) {
+        (Some(reason), _) => Err(format!(
+            "Запись прервана, в архиве только принятые до этого данные. {reason}"
+        )),
+        (None, Some(e)) => Err(format!("Данные сохранены, разбор не выполнен. {e}")),
+        (None, None) => Ok(()),
+    }
 }
 
 pub fn run_cli() -> ExitCode {

@@ -59,8 +59,13 @@ fn open(path: &Path) -> Fallible<Session> {
     if !path.is_file() {
         return Err("Выберите обычный файл.".into());
     }
-    let file = File::open(path)?;
+    let mut file = File::open(path)?;
     let ext = extension(path);
+    if ext == "part" {
+        let session = crate::backup::read(&mut file)?;
+        validate(&session)?;
+        return Ok(session);
+    }
     if ext == "zip" {
         let files = read_zip(file)?;
         if files.contains_key("manifest.json") {
@@ -95,7 +100,7 @@ fn open(path: &Path) -> Fallible<Session> {
             name: "source-01-0001.txt".into(),
             bytes,
         }]),
-        _ => Err("Поддерживаются ZIP, BIN, RAW, HEX и TXT.".into()),
+        _ => Err("Поддерживаются ZIP, BIN, RAW, HEX, TXT и PART.".into()),
     }
 }
 
@@ -148,10 +153,11 @@ fn digest(bytes: &[u8]) -> String {
 
 /// Publish only a completed archive; never truncate an existing operator file.
 pub fn save(path: &Path, session: &Session, summary: &str) -> Result<(), String> {
-    write_archive(path, session, summary).map_err(|e| format!("Не удалось сохранить сеанс. {e}"))
+    write_archive(path, session, summary, MAX_ZIP as u64)
+        .map_err(|e| format!("Не удалось сохранить сеанс. {e}"))
 }
 
-fn write_archive(path: &Path, session: &Session, summary: &str) -> Fallible<()> {
+fn write_archive(path: &Path, session: &Session, summary: &str, max: u64) -> Fallible<()> {
     if extension(path) != "zip" {
         return Err("Укажите расширение .zip.".into());
     }
@@ -207,8 +213,23 @@ fn write_archive(path: &Path, session: &Session, summary: &str) -> Fallible<()> 
     }
     zip.start_file("manifest.json", options)?;
     zip.write_all(&description)?;
-    zip.finish()?.sync_all()?;
-    temp.persist_noclobber(path).map_err(|e| e.error)?;
+    let file = zip.finish()?;
+    // Do not publish a file that `load` would refuse.
+    if file.metadata()?.len() > max {
+        return Err(format!(
+            "Архив больше {} МиБ. Сохраняйте журналы частями.",
+            max / MIB as u64
+        )
+        .into());
+    }
+    file.sync_all()?;
+    temp.persist_noclobber(path).map_err(|e| {
+        if e.error.kind() == std::io::ErrorKind::AlreadyExists {
+            "Файл с таким именем уже есть. Он не изменён, выберите другое имя.".into()
+        } else {
+            Box::<dyn std::error::Error + Send + Sync>::from(e.error)
+        }
+    })?;
     Ok(())
 }
 

@@ -126,6 +126,91 @@ class ReaderPTY(unittest.TestCase):
         self.assertFalse(archive.exists())
         self.assertFalse(select.select([tap], [], [], 0)[0], "Reader transmitted while idle")
 
+    def test_failures_keep_the_received_bytes(self):
+        noise = b"\xaa\x12\x00\x55" * 300
+
+        def start(name, seconds="60"):
+            master, slave = os.openpty()
+            path = os.ttyname(slave)
+            archive = self.folder / name
+            reader = self.launch(READER, "--serial", path, "--duration", seconds, "--archive", archive)
+            os.close(slave)
+            return master, reader, archive, archive.with_name(name + ".part")
+
+        def feed(master, copy, data):
+            size = copy.stat().st_size
+            for i in range(0, len(data), 512):
+                os.write(master, data[i:i + 512])
+            deadline = time.monotonic() + 5
+            while copy.stat().st_size < size + 2 * len(data):
+                self.assertLess(time.monotonic(), deadline, "The backup is incomplete")
+                time.sleep(0.01)
+
+        def saved(archive):
+            with zipfile.ZipFile(archive) as z:
+                return z.read("raw/data.bin"), json.loads(z.read("settings.json"))["notes"][-1]
+
+        # Ctrl+C is a normal way to finish early.
+        master, reader, archive, copy = start("stop.zip")
+        feed(master, copy, noise)
+        reader.send_signal(signal.SIGINT)
+        self.assertEqual(reader.wait(timeout=4), 0, reader.stderr.read())
+        os.close(master)
+        data, note = saved(archive)
+        self.assertEqual(data, noise)
+        self.assertIn("остановлена", note)
+        self.assertFalse(copy.exists())
+
+        # An unplugged adapter ends the recording with an error, not without data.
+        master, reader, archive, copy = start("unplug.zip")
+        feed(master, copy, noise)
+        os.close(master)
+        self.assertEqual(reader.wait(timeout=4), 1)
+        self.assertIn("прервана", reader.stderr.read().decode())
+        data, note = saved(archive)
+        self.assertEqual(data, noise)
+        self.assertIn("неполный", note)
+        self.assertFalse(copy.exists())
+
+        # A killed process leaves the copy, which must not be overwritten.
+        master, reader, archive, copy = start("killed.zip")
+        feed(master, copy, noise)
+        reader.kill()
+        reader.wait(timeout=4)
+        os.close(master)
+        self.assertFalse(archive.exists())
+        again = subprocess.run([READER, "--serial", "missing", "--duration", "1", "--archive", archive],
+                               timeout=4, capture_output=True)
+        self.assertNotEqual(again.returncode, 0)
+        self.assertIn(str(copy), again.stderr.decode())
+        subprocess.run([READER, "--analyze", copy, "--archive", archive],
+                       timeout=4, capture_output=True, check=True)
+        data, note = saved(archive)
+        self.assertEqual(data, noise)
+        self.assertIn("Восстановлено", note)
+
+        # The target name was taken during the recording.
+        master, reader, archive, copy = start("taken.zip", "2")
+        feed(master, copy, noise)
+        archive.write_bytes(b"keep")
+        self.assertEqual(reader.wait(timeout=5), 1)
+        os.close(master)
+        self.assertIn(str(copy), reader.stderr.read().decode())
+        self.assertEqual(archive.read_bytes(), b"keep")
+        self.assertTrue(copy.exists())
+
+        # A stuck line has too many frame starts to list, but it can be saved.
+        master, reader, archive, copy = start("stuck.zip", "6")
+        flood = b"\xaa" * 100_001
+        feed(master, copy, flood)
+        self.assertEqual(reader.wait(timeout=9), 0, reader.stderr.read())
+        os.close(master)
+        self.assertEqual(saved(archive)[0], flood)
+        summary = subprocess.run([READER, "--analyze", archive], timeout=9,
+                                 capture_output=True, check=True).stdout.decode()
+        self.assertIn("Обрывы: 100001", summary)
+        self.assertIn("Записей не показано: 1", summary)
+
     def check_archive(self, tap, path, expected):
         # Replay only the emulator's bytes into the now-idle PTY. The analysis
         # must preserve the bad CRC as well as all zeroes and escaped bytes.

@@ -85,7 +85,8 @@ pub(super) fn monthly(mut files: Files) -> Fallible<Session> {
     if !text.starts_with("DOM2000 ") || files.is_empty() {
         return Err("Ожидается ZIP сеанса или журналов DOM2000.".into());
     }
-    let mut logs = Vec::new();
+    let mut logs: Vec<LogFile> = Vec::new();
+    let mut copies = Vec::new();
     for (path, bytes) in files {
         let parts: Vec<_> = path.split('/').collect();
         let [source, year, name] = parts.as_slice() else {
@@ -99,12 +100,27 @@ pub(super) fn monthly(mut files: Files) -> Fallible<Session> {
         {
             return Err("Неизвестный файл в архиве DOM2000.".into());
         }
+        // The same month found twice would show each packet twice.
+        let prefix = format!("{source}-");
+        if logs
+            .iter()
+            .any(|log| log.name.starts_with(&prefix) && log.bytes == bytes)
+        {
+            copies.push(path);
+            continue;
+        }
         logs.push(LogFile {
             name: format!("{source}-{:04}.txt", logs.len() + 1),
             bytes,
         });
     }
     let mut session = dom(logs)?;
+    for path in copies {
+        session
+            .settings
+            .notes
+            .push(format!("Точная копия другого журнала пропущена. {path}"));
+    }
     if text.contains("SKIPPED") || !text.trim_end().ends_with("Skips: 0") {
         session
             .settings
@@ -158,8 +174,13 @@ pub(super) fn dom(logs: Vec<LogFile>) -> Fallible<Session> {
             let stamp = if marker(first) {
                 None
             } else {
-                let Some(time) = fields.next() else { continue };
-                if !fields.next().is_some_and(marker) {
+                let Some(mut time) = fields.next() else {
+                    continue;
+                };
+                // Delphi omits the time of day at exactly midnight.
+                if marker(time) {
+                    time = "0:00:00";
+                } else if !fields.next().is_some_and(marker) {
                     continue;
                 }
                 let Ok(date) =

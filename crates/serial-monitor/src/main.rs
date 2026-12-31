@@ -3,6 +3,7 @@
 mod chart;
 mod counters;
 mod input;
+mod keep;
 mod live;
 mod view;
 
@@ -10,13 +11,19 @@ use iced::{Event, Size, Subscription, Task, Theme, event, keyboard, widget, wind
 use serial_diagnostics::{Analysis, Direction, Origin, Record, Session, Status};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Instant;
 
 const START: Size = Size::new(1176., 762.);
 const MIN: Size = Size::new(800., 520.);
 
 fn main() -> iced::Result {
     iced::application(
-        || App::start(std::env::args_os().nth(1).map(PathBuf::from)),
+        || {
+            App::start(
+                std::env::args_os().nth(1).map(PathBuf::from),
+                keep::folder(),
+            )
+        },
         App::update,
         App::view,
     )
@@ -30,6 +37,8 @@ fn main() -> iced::Result {
         size: START,
         min_size: Some(MIN),
         position: window::Position::Centered,
+        // The app closes itself once the port is free and nothing is lost.
+        exit_on_close_request: false,
         ..Default::default()
     })
     .subscription(App::events)
@@ -61,6 +70,22 @@ impl Data {
             session,
             analysis,
         }))
+    }
+
+    /// Received bytes stay available for saving even if they cannot be analysed.
+    fn recorded(name: String, mut session: Session) -> Arc<Self> {
+        let analysis = serial_diagnostics::analyze(&session).unwrap_or_else(|e| {
+            session
+                .settings
+                .notes
+                .push(format!("Разбор не выполнен. {e}"));
+            Analysis::default()
+        });
+        Arc::new(Self {
+            name,
+            session,
+            analysis,
+        })
     }
 }
 
@@ -102,9 +127,12 @@ enum Msg {
     Browse,
     Load(PathBuf),
     Loaded(Result<Option<Arc<Data>>, String>),
-    Captured(Result<(Arc<Data>, Option<String>), String>),
+    Captured(Result<keep::Recorded, String>),
+    Recovered(Option<keep::Recorded>),
     Export,
     Saved(Result<Option<PathBuf>, String>),
+    Close,
+    Answer(keep::Answer),
     Filter(Filter),
     Search(String),
     Select(usize),
@@ -133,6 +161,14 @@ struct App {
     info: bool,
     busy: Option<&'static str>,
     notice: Option<Result<String, String>>,
+    /// Folder for copies of running recordings. None disables them.
+    backups: Option<PathBuf>,
+    /// Set while `data` is a recording without a ZIP, with its copy if any.
+    unsaved: Option<Option<Arc<serial_diagnostics::Backup>>>,
+    saving: Option<Arc<Data>>,
+    /// Action that waits for a decision about the unsaved recording.
+    ask: Option<Box<Msg>>,
+    closing: Option<Instant>,
 }
 
 impl Default for App {
@@ -153,6 +189,11 @@ impl Default for App {
             info: false,
             busy: None,
             notice: None,
+            backups: None,
+            unsaved: None,
+            saving: None,
+            ask: None,
+            closing: None,
         }
     }
 }
@@ -166,9 +207,21 @@ async fn blocking<T: Send + 'static>(
 }
 
 impl App {
-    fn start(path: Option<PathBuf>) -> (Self, Task<Msg>) {
-        let mut app = Self::default();
-        let task = app.update(path.map(Msg::Load).unwrap_or(Msg::Mode(Mode::Demo)));
+    fn start(path: Option<PathBuf>, backups: Option<PathBuf>) -> (Self, Task<Msg>) {
+        let mut app = Self {
+            backups,
+            ..Self::default()
+        };
+        let recover = path.is_none().then(|| app.backups.clone()).flatten();
+        let mut task = app.update(path.map(Msg::Load).unwrap_or(Msg::Mode(Mode::Demo)));
+        if let Some(folder) = recover {
+            app.busy = Some("Поиск несохранённой записи…");
+            let find = blocking(move || Ok(keep::recover(&folder)));
+            task = Task::batch([
+                task,
+                Task::perform(find, |r| Msg::Recovered(r.unwrap_or(None))),
+            ]);
+        }
         (app, task)
     }
 
@@ -178,6 +231,7 @@ impl App {
                 Some(Msg::Resize(size))
             }
             Event::Window(window::Event::FileDropped(path)) => Some(Msg::Load(path)),
+            Event::Window(window::Event::CloseRequested) => Some(Msg::Close),
             Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) => {
                 use keyboard::{Key, key::Named};
                 match key.as_ref() {
@@ -300,23 +354,48 @@ impl App {
                 self.size = size;
                 return Task::none();
             }
+            Msg::Close => return self.close(),
+            Msg::Input(input::Action::Start) if self.unsaved.is_some() && !self.capturing() => {
+                self.ask = Some(Box::new(msg));
+            }
             Msg::Input(action) => return input::Form::handle(self, action),
-            Msg::Clear if self.mode == Mode::Capture && !self.capturing() => {
+            Msg::Clear if self.mode == Mode::Capture && !self.capturing() && self.ask.is_none() => {
                 return self.update(Msg::Mode(Mode::Analyze));
             }
-            Msg::Captured(result) => match result {
-                Ok((data, interrupted)) => {
-                    self.show_recording(data);
-                    if let Some(reason) = interrupted {
-                        self.notice = Some(Err(format!(
-                            "Запись прервана. Сохраните принятые данные в ZIP. {reason}"
-                        )));
-                    } else {
-                        return self.update(Msg::Export);
+            Msg::Captured(result) => {
+                let closing = self.closing.take().is_some();
+                match result {
+                    Ok(recorded) => {
+                        let interrupted = recorded.interrupted.clone();
+                        self.keep(recorded);
+                        if let Some(reason) = &interrupted {
+                            self.notice = Some(Err(format!(
+                                "Запись прервана. Сохраните принятые данные в ZIP. {reason}"
+                            )));
+                        }
+                        if closing {
+                            return self.close();
+                        }
+                        if interrupted.is_none() {
+                            return self.update(Msg::Export);
+                        }
+                    }
+                    Err(e) => {
+                        let task = input::Form::failed(self, e);
+                        return if closing { self.close() } else { task };
                     }
                 }
-                Err(e) => return input::Form::failed(self, e),
-            },
+            }
+            Msg::Recovered(recorded) => {
+                self.busy = None;
+                let Some(recorded) = recorded else {
+                    return Task::none();
+                };
+                self.keep(recorded);
+                self.notice = Some(Err(
+                    "Прошлая запись не была сохранена. Проверьте её и сохраните в ZIP.".into(),
+                ));
+            }
             Msg::Loaded(result) => {
                 self.busy = None;
                 match result {
@@ -325,17 +404,16 @@ impl App {
                     Err(e) => self.notice = Some(Err(e)),
                 }
             }
-            Msg::Saved(result) => {
-                self.busy = None;
-                self.notice = match result {
-                    Ok(Some(p)) => Some(Ok(format!("Архив сохранён   {}", p.display()))),
-                    Ok(None) => None,
-                    Err(e) => Some(Err(e)),
-                };
-            }
+            Msg::Saved(result) => return self.saved(result),
             _ if self.busy.is_some() => return Task::none(),
+            Msg::Answer(answer) => return self.answer(answer),
+            Msg::Clear if self.ask.is_some() => return self.answer(keep::Answer::Cancel),
+            _ if self.ask.is_some() => return Task::none(),
             Msg::Mode(_) | Msg::Browse | Msg::Load(_) | Msg::Export if self.capturing() => {
                 return Task::none();
+            }
+            Msg::Browse | Msg::Load(_) if self.unsaved.is_some() => {
+                self.ask = Some(Box::new(msg));
             }
             Msg::Browse | Msg::Load(_) if self.mode == Mode::Capture => {
                 // Leaving setup cancels any in-flight list request. File errors
@@ -378,7 +456,10 @@ impl App {
                     async {
                         let Some(file) = rfd::AsyncFileDialog::new()
                             .set_title("Открыть запись или архив")
-                            .add_filter("Записи и журналы", &["zip", "bin", "raw", "hex", "txt"])
+                            .add_filter(
+                                "Записи и журналы",
+                                &["zip", "bin", "raw", "hex", "txt", "part"],
+                            )
                             .pick_file()
                             .await
                         else {
@@ -401,37 +482,7 @@ impl App {
                 let Some(data) = self.current().cloned() else {
                     return Task::none();
                 };
-                self.busy = Some("Сохранение архива…");
-                return Task::perform(
-                    async move {
-                        let Some(file) = rfd::AsyncFileDialog::new()
-                            .set_title("Сохранить новый архив сеанса")
-                            .set_file_name("serial-session.zip")
-                            .add_filter("Архив сеанса", &["zip"])
-                            .save_file()
-                            .await
-                        else {
-                            return Ok(None);
-                        };
-                        let mut path = file.path().to_owned();
-                        if !path
-                            .extension()
-                            .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
-                        {
-                            path.as_mut_os_string().push(".zip");
-                        }
-                        blocking(move || {
-                            serial_diagnostics::save(
-                                &path,
-                                &data.session,
-                                &data.analysis.summary(),
-                            )?;
-                            Ok(Some(path))
-                        })
-                        .await
-                    },
-                    Msg::Saved,
-                );
+                return self.export(data);
             }
             Msg::Filter(f) => {
                 self.filter = f;
