@@ -10,6 +10,7 @@ emulator replies are mirrored to the reader on a third openpty() pair.
 from contextlib import ExitStack
 from pathlib import Path
 import binascii
+import json
 import os
 import re
 import select
@@ -19,6 +20,7 @@ import sys
 import tempfile
 import time
 import unittest
+import zipfile
 
 from test_collector_pty import BIN_DIR, ESCAPED, frame, send_fragments, virtual_port
 
@@ -115,6 +117,131 @@ class ReaderPTY(unittest.TestCase):
         self.assertFalse(select.select([master], [], [], 0.1)[0], "Reader echoed data")
         self.assertIsNone(reader.poll())
 
+    def test_idle_timed_reader_reports_no_data(self):
+        tap, path = self.stack.enter_context(virtual_port())
+        archive = self.folder / "empty.zip"
+        reader = self.launch(READER, "--serial", path, "--duration", "1", "--archive", archive)
+        self.assertNotEqual(reader.wait(timeout=4), 0)
+        self.assertIn("Нет принятых байтов", reader.stderr.read().decode())
+        self.assertFalse(archive.exists())
+        self.assertFalse(select.select([tap], [], [], 0)[0], "Reader transmitted while idle")
+
+    def test_failures_keep_the_received_bytes(self):
+        noise = b"\xaa\x12\x00\x55" * 300
+
+        def start(name, seconds="60"):
+            master, slave = os.openpty()
+            path = os.ttyname(slave)
+            archive = self.folder / name
+            reader = self.launch(READER, "--serial", path, "--duration", seconds, "--archive", archive)
+            os.close(slave)
+            return master, reader, archive, archive.with_name(name + ".part")
+
+        def feed(master, copy, data):
+            size = copy.stat().st_size
+            for i in range(0, len(data), 512):
+                os.write(master, data[i:i + 512])
+            deadline = time.monotonic() + 5
+            while copy.stat().st_size < size + 2 * len(data):
+                self.assertLess(time.monotonic(), deadline, "The backup is incomplete")
+                time.sleep(0.01)
+
+        def saved(archive):
+            with zipfile.ZipFile(archive) as z:
+                return z.read("raw/data.bin"), json.loads(z.read("settings.json"))["notes"][-1]
+
+        # Ctrl+C is a normal way to finish early.
+        master, reader, archive, copy = start("stop.zip")
+        feed(master, copy, noise)
+        reader.send_signal(signal.SIGINT)
+        self.assertEqual(reader.wait(timeout=4), 0, reader.stderr.read())
+        os.close(master)
+        data, note = saved(archive)
+        self.assertEqual(data, noise)
+        self.assertIn("остановлена", note)
+        self.assertFalse(copy.exists())
+
+        # An unplugged adapter ends the recording with an error, not without data.
+        master, reader, archive, copy = start("unplug.zip")
+        feed(master, copy, noise)
+        os.close(master)
+        self.assertEqual(reader.wait(timeout=4), 1)
+        self.assertIn("прервана", reader.stderr.read().decode())
+        data, note = saved(archive)
+        self.assertEqual(data, noise)
+        self.assertIn("неполный", note)
+        self.assertFalse(copy.exists())
+
+        # A killed process leaves the copy, which must not be overwritten.
+        master, reader, archive, copy = start("killed.zip")
+        feed(master, copy, noise)
+        reader.kill()
+        reader.wait(timeout=4)
+        os.close(master)
+        self.assertFalse(archive.exists())
+        again = subprocess.run([READER, "--serial", "missing", "--duration", "1", "--archive", archive],
+                               timeout=4, capture_output=True)
+        self.assertNotEqual(again.returncode, 0)
+        self.assertIn(str(copy), again.stderr.decode())
+        subprocess.run([READER, "--analyze", copy, "--archive", archive],
+                       timeout=4, capture_output=True, check=True)
+        data, note = saved(archive)
+        self.assertEqual(data, noise)
+        self.assertIn("Восстановлено", note)
+
+        # The target name was taken during the recording.
+        master, reader, archive, copy = start("taken.zip", "2")
+        feed(master, copy, noise)
+        archive.write_bytes(b"keep")
+        self.assertEqual(reader.wait(timeout=5), 1)
+        os.close(master)
+        self.assertIn(str(copy), reader.stderr.read().decode())
+        self.assertEqual(archive.read_bytes(), b"keep")
+        self.assertTrue(copy.exists())
+
+        # A stuck line has too many frame starts to list, but it can be saved.
+        master, reader, archive, copy = start("stuck.zip", "6")
+        flood = b"\xaa" * 100_001
+        feed(master, copy, flood)
+        self.assertEqual(reader.wait(timeout=9), 0, reader.stderr.read())
+        os.close(master)
+        self.assertEqual(saved(archive)[0], flood)
+        summary = subprocess.run([READER, "--analyze", archive], timeout=9,
+                                 capture_output=True, check=True).stdout.decode()
+        self.assertIn("Обрывы: 100001", summary)
+        self.assertIn("Записей не показано: 1", summary)
+
+    def check_archive(self, tap, path, expected):
+        # Replay only the emulator's bytes into the now-idle PTY. The analysis
+        # must preserve the bad CRC as well as all zeroes and escaped bytes.
+        archive = self.folder / "Проверка записи.zip"
+        reader = self.launch(READER, "--serial", path, "--duration", "1", "--archive", archive)
+        send_fragments(tap, expected)
+        self.assertEqual(reader.wait(timeout=4), 0, reader.stderr.read())
+        self.assertFalse(select.select([tap], [], [], 0)[0], "Reader transmitted during capture")
+        with zipfile.ZipFile(archive) as z:
+            self.assertEqual(z.read("raw/data.bin"), expected)
+            settings = json.loads(z.read("settings.json"))
+            self.assertEqual(settings["origin"], "serial")
+            self.assertEqual(settings["port"], path)
+            self.assertEqual((settings["baud"], settings["format"]), (28800, "8N2"))
+            self.assertIsInstance(settings["started_unix_ms"], int)
+            events = [json.loads(row) for row in z.read("events.jsonl").splitlines()]
+            self.assertGreater(len(events), 1)
+            self.assertTrue(all(e["direction"] == "unknown" for e in events))
+            times = [e["at_us"] for e in events]
+            self.assertTrue(all(isinstance(t, int) and t >= 0 for t in times))
+            self.assertEqual(times, sorted(times))
+            self.assertEqual(sum(e["length"] for e in events), len(expected))
+            summary = z.read("summary.txt").strip()
+            lines = summary.splitlines()
+            self.assertIn(b"TX: 0", lines)
+            self.assertIn(f"RX: {POLLS * 2 - 1}".encode(), lines)
+            self.assertIn(b"CRC: 1", lines)
+        result = subprocess.run([READER, "--analyze", archive], timeout=4,
+                                capture_output=True, check=True)
+        self.assertEqual(result.stdout.strip(), summary)
+
     def capture(self, profile, sensors):
         client, collector_path = self.stack.enter_context(virtual_port())
         server, emulator_path = self.stack.enter_context(virtual_port())
@@ -169,6 +296,7 @@ class ReaderPTY(unittest.TestCase):
         self.assertIn(reader.wait(timeout=3), (0, -signal.SIGTERM), reader.stderr.read())
         self.assertEqual(output.read_bytes(), expected)
         self.assertFalse(select.select([tap], [], [], 0)[0], "Reader transmitted on exit")
+        self.check_archive(tap, reader_path, expected)
         if directory := os.environ.get("READER_DEMO_DIR"):
             data = output.read_bytes()
             with (Path(directory) / f"emulator-{profile}.bin").open("xb") as dest:

@@ -1,0 +1,23 @@
+[package]
+name = "serial-monitor"
+version = "0.1.0"
+edition = "2024"
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+com_port_reader = { path = "../com-port-reader" }
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+rfd = { version = "0.15.4", default-features = false, features = ["xdg-portal","tokio"] }
+serial-diagnostics = { path = "../serial-diagnostics" }
+tokio = { version = "1", features = ["rt"] }
+iced = { version = "=0.14.0", default-features = false, features = ["tiny-skia", "canvas", "advanced-shaping", "tokio"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+iced = { version = "=0.14.0", default-features = false, features = ["x11", "wayland"] }
+
+[dev-dependencies]
+iced_runtime = "=0.14.0"
+iced_tiny_skia = "=0.14.1"
+png = "0.17"
+tempfile = "3"

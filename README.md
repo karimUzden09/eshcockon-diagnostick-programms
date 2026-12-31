@@ -23,6 +23,12 @@ cargo run --locked
 
 По умолчанию отрисовка работает на CPU через tiny-skia. Для проверки GPU используйте `cargo run --locked --features gpu -- --renderer=gpu`.
 
+## Serial Monitor
+
+[Отдельный графический монитор](docs/serial-monitor.md) открывает записи BIN, RAW, HEX, журналы DOM2000 и [диагностические ZIP](docs/diagnostic-format.md). Для проверки без оборудования выполните `cargo run --locked -p serial-monitor`. При запуске эмулятор обменивается пакетами с программой. Нажмите на пакет для паузы и выберите поле в расшифровке, чтобы подсветить его байты. В режиме записи монитор показывает данные с выделенного входа по мере поступления. В режиме анализа можно открыть сохранённый ZIP и проверить те же показания.
+
+Для локальной сборки комплекта на Mac с Apple Silicon запустите `bash packaging/monitor-macos.sh`. В GitHub Actions процесс **Serial Monitor · Windows x86** собирает ZIP для проверки. При публикации релиза с тегом вида `serial-monitor-v0.1.0` он прикладывает к этому релизу `serial-monitor.exe` и `serial-monitor-windows-x86.zip`. Открытие PR и ручная проверка не создают релиз.
+
 ## Что входит в проект
 
 | Каталог | Назначение |
@@ -31,6 +37,7 @@ cargo run --locked
 | [model](crates/model) и [telemetry](crates/telemetry) | Состояние, воспроизведение, расчёты и имитация отдельно от Iced |
 | [archive](crates/archive) и [export](crates/export) | Чтение SQLite, расчёт выборок и экспорт |
 | [collector](crates/collector) | Фоновые процессы `eles-collector` и `eles-emulator`, проверка кадров, запись SQLite |
+| [serial-monitor](crates/serial-monitor) и [serial-diagnostics](crates/serial-diagnostics) | Графический анализатор, проверка записей, импорт и сохранение сеансов |
 | [com-port-reader](crates/com-port-reader/README.md) | Утилита `com_port_reader` для приёма необработанных байтов на выделенном входе |
 | [tools/archive](tools/archive/README.md) | Генерация данных, импорт копий DOM2000, независимая проверка ведомостей |
 | [packaging](packaging) | Сборка для macOS и Windows x86, сценарии запуска и [одиночный BAT для журналов](packaging/collect-dom2000-logs.bat) |

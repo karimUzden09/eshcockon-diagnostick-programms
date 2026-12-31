@@ -2,6 +2,7 @@
 
 mod cli;
 mod demo_session;
+pub mod diagnostics;
 mod emulator;
 mod line;
 pub mod measure;

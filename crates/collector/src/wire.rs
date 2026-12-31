@@ -1,8 +1,8 @@
 //! Only the DOM2000 data link. No Modbus assumptions and no actuator commands.
 use eshkakon_telemetry::Source;
 
-const START: u8 = 0xaa;
-const ESC: u8 = 0x55;
+pub(crate) const START: u8 = 0xaa;
+pub(crate) const ESC: u8 = 0x55;
 const RESERVED: [u8; 4] = [START, ESC, 0xbb, 0xcc];
 pub(crate) const HOST: u8 = 0x12;
 pub(crate) const STATION: u8 = 0x1a;
@@ -81,7 +81,7 @@ impl Frame {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Fault {
+pub enum Fault {
     Crc,
     Escape,
     Partial,
@@ -141,20 +141,27 @@ impl Decoder {
         if bytes.len() < end + 2 {
             return None;
         }
-        let result = if checksum(&bytes[..end]) == u16::from_le_bytes([bytes[end], bytes[end + 1]])
-        {
-            Ok(Frame {
-                to: bytes[1],
-                from: bytes[2],
-                seq: bytes[3],
-                raw: bytes[5..end].to_vec(),
-            })
-        } else {
-            Err(Fault::Crc)
-        };
+        let result = check_packet(bytes);
         self.reset();
         Some(result)
     }
+}
+
+/// One complete packet after unescaping. Shared with DOM2000 journal inspection.
+pub(crate) fn check_packet(bytes: &[u8]) -> Result<Frame, Fault> {
+    let end = usize::from(*bytes.get(4).ok_or(Fault::Partial)?) + 5;
+    if bytes[0] != START || bytes.len() != end + 2 {
+        return Err(Fault::Partial);
+    }
+    if checksum(&bytes[..end]) != u16::from_le_bytes([bytes[end], bytes[end + 1]]) {
+        return Err(Fault::Crc);
+    }
+    Ok(Frame {
+        to: bytes[1],
+        from: bytes[2],
+        seq: bytes[3],
+        raw: bytes[5..end].to_vec(),
+    })
 }
 
 #[cfg(test)]

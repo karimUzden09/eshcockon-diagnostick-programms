@@ -1,0 +1,4 @@
+# The 32-bit programs run on old PCs of the station. Link the C runtime into
+# them, because VCRUNTIME140.dll may be missing there.
+[target.i686-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

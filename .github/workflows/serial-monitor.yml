@@ -1,0 +1,96 @@
+name: Serial Monitor · Windows x86
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/serial-monitor.yml'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'crates/serial-monitor/**'
+      - 'crates/serial-diagnostics/**'
+      - 'crates/com-port-reader/**'
+      - 'crates/collector/**'
+      - 'crates/telemetry/**'
+      - 'docs/serial-monitor.md'
+      - 'docs/diagnostic-format.md'
+  workflow_dispatch:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+jobs:
+  portable:
+    if: github.event_name != 'release' || startsWith(github.event.release.tag_name, 'serial-monitor-v')
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Build standalone 32-bit programs
+        run: |
+          rustup target add i686-pc-windows-msvc
+          cargo build --release --locked --target i686-pc-windows-msvc -p serial-monitor -p com_port_reader --bins
+      - name: Verify the binaries and package only the synthetic session
+        shell: python
+        run: |
+          from pathlib import Path
+          from subprocess import check_output
+          from tempfile import TemporaryDirectory
+          from zipfile import ZIP_DEFLATED, ZipFile
+
+          release = Path("target/i686-pc-windows-msvc/release").resolve()
+          gui, cli = release / "serial-monitor.exe", release / "com_port_reader.exe"
+          for exe in (gui, cli):
+              with exe.open("rb") as f:
+                  f.seek(0x3c)
+                  f.seek(int.from_bytes(f.read(4), "little"))
+                  if f.read(6) != b"PE\0\0L\x01":
+                      raise ValueError(f"{exe} is not an x86 PE binary")
+
+          with TemporaryDirectory() as work:
+              demo = Path(work) / "demo-A.zip"
+              result = check_output([cli, "--demo", "A", "--cycles", "5", "--fault-every", "3",
+                                     "--archive", demo], cwd=work, timeout=30)
+              replay = check_output([cli, "--analyze", demo], cwd=work, timeout=30)
+              if result != replay or not {b"TX: 5", b"RX: 9", b"CRC: 1"}.issubset(replay.splitlines()):
+                  raise ValueError("Unexpected emulator results after reopening the diagnostic archive")
+
+              with ZipFile("serial-monitor-windows-x86.zip", "x", ZIP_DEFLATED) as package:
+                  for src in (gui, cli, demo):
+                      package.write(src, src.name)
+                  package.write("docs/serial-monitor.md", "README.md")
+                  package.write("docs/diagnostic-format.md", "diagnostic-format.md")
+                  package.write("crates/com-port-reader/README.md", "CLI.md")
+      - uses: actions/upload-artifact@v7
+        with:
+          path: serial-monitor-windows-x86.zip
+          archive: false
+          if-no-files-found: error
+
+  attach:
+    needs: portable
+    if: github.event_name == 'release' && startsWith(github.event.release.tag_name, 'serial-monitor-v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: serial-monitor-windows-x86.zip
+          skip-decompress: true
+      - name: Attach the GUI and portable bundle to the existing release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+        shell: bash
+        run: |
+          [[ "$TAG" == serial-monitor-v* ]] || exit 0
+          unzip -p serial-monitor-windows-x86.zip serial-monitor.exe > serial-monitor.exe
+          gh release upload "$TAG" serial-monitor.exe serial-monitor-windows-x86.zip --repo "$GITHUB_REPOSITORY"
